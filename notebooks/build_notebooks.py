@@ -1,0 +1,212 @@
+"""Generates the seven Kaggle notebooks (run: python notebooks/build_notebooks.py)."""
+from __future__ import annotations
+
+import os
+
+import nbformat as nbf
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+SETUP = r'''# ---- SETUP (identical in every notebook) -----------------------------------------------
+# Kaggle settings for this notebook: Accelerator = None (CPU), Internet = ON, Persistence = files.
+# Secrets (Add-ons > Secrets, tick each for this notebook):
+#   GITHUB_TOKEN     fine-grained, read-only "Contents" on the private aigi-ingest repo
+#   HF_TOKEN         Hugging Face read token (DINOv3/AIGI-Now terms accepted on the website)
+#   KAGGLE_USERNAME, KAGGLE_KEY   from kaggle.json, used to publish private output datasets
+REPO = "YOUR_GITHUB_USER/aigi-ingest"   # <- your private repo
+COMMIT = "main"                         # <- pin a commit SHA for reproducible runs
+HF_WHEEL_REPO = ""                      # optional fallback: "user/aigi-ingest" model repo holding the wheel
+
+import os, sys, subprocess, glob
+NB_NAME = "__NB_NAME__"
+FIXTURE = bool(os.environ.get("AIGI_FIXTURES"))          # local end-to-end tests only
+
+def _secret(k):
+    if os.environ.get(k):
+        return os.environ[k]
+    try:
+        from kaggle_secrets import UserSecretsClient
+        v = UserSecretsClient().get_secret(k)
+        if v:
+            os.environ[k] = v
+        return v
+    except Exception:
+        return None
+
+def _pip(args, secret=""):
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-input", *args],
+                       capture_output=True, text=True)
+    if r.returncode:
+        out = (r.stdout + r.stderr)[-3000:]
+        raise RuntimeError(out.replace(secret, "***") if secret else out)
+
+if not FIXTURE:
+    for k in ("GITHUB_TOKEN", "HF_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
+        _secret(k)
+    tok = os.environ.get("GITHUB_TOKEN", "")
+    try:
+        url = (f"git+https://x-access-token:{tok}@github.com/{REPO}.git@{COMMIT}" if tok
+               else f"git+https://github.com/{REPO}.git@{COMMIT}")
+        _pip(["--no-deps", "--force-reinstall", url], secret=tok)          # never prints the token
+    except Exception as e:
+        if not HF_WHEEL_REPO:
+            raise
+        print("GitHub install failed, using the Hugging Face wheel:", str(e)[:300])
+        from huggingface_hub import hf_hub_download, list_repo_files
+        whl = sorted(f for f in list_repo_files(HF_WHEEL_REPO, token=os.environ.get("HF_TOKEN")) if f.endswith(".whl"))[-1]
+        _pip(["--no-deps", "--force-reinstall", hf_hub_download(HF_WHEEL_REPO, whl, token=os.environ.get("HF_TOKEN"))])
+    # extras only, no dependency resolution: Kaggle's numpy/pandas/torch stay untouched
+    _pip(["--no-deps", "stream-unzip", "stream-inflate", "pycryptodome", "invisible-watermark", "PyWavelets"])
+    # record the EXACT commit that was installed (a branch name like "main" is not reproducible)
+    import json as _json
+    from importlib.metadata import distribution
+    try:
+        _du = _json.loads(distribution("aigi-ingest").read_text("direct_url.json") or "{}")
+        os.environ["AIGI_CODE_VERSION"] = _du.get("vcs_info", {}).get("commit_id", COMMIT)[:12]
+    except Exception:
+        os.environ["AIGI_CODE_VERSION"] = COMMIT
+    if COMMIT in ("main", "master"):
+        print("NOTE: COMMIT is a branch; pin the SHA", os.environ["AIGI_CODE_VERSION"], "in every notebook")
+    for _k in ("KAGGLE_USERNAME", "KAGGLE_KEY"):
+        if not os.environ.get(_k):
+            print(f"NOTE: secret {_k} missing: outputs cannot be published automatically")
+
+import importlib, aigi_ingest
+from aigi_ingest import jobs, env as aenv
+print("aigi_ingest", aigi_ingest.__version__, "| code", os.environ.get("AIGI_CODE_VERSION", "local"),
+      "| fixture" if FIXTURE else "| kaggle")
+PLAN_DIR = os.environ.get("AIGI_PLAN_DIR")          # None on Kaggle: the attached aigi-plan-v1 is used
+OUT_ROOT = os.environ.get("AIGI_OUT_ROOT")          # None on Kaggle: /kaggle/working or scratch
+PUBLISH = not FIXTURE
+LOG = jobs.make_logger(os.path.join(OUT_ROOT or "/kaggle/working", "logs", f"{NB_NAME}.log"))
+'''
+
+NBS = {
+    "nb0_plan": {
+        "title": "NB-0 · Plan (metadata only)",
+        "time": "~1-1.5 h (phase A ~40 min, then phase B after your review)",
+        "inputs": "Attach: `tiny-genimage`, a WikiArt mirror (slug `wikiart`), `coco-2017-dataset`; "
+                  "after review also your `aigi-family-table` dataset.",
+        "body": [
+            ("md", "**Phase A** (no reviewed table attached): indexes Parquet metadata over HTTP, drafts the "
+                   "generator-to-family table and stops. Download `family_table_DRAFT.csv` from the output, "
+                   "review every row (family, base, vae, role; `reviewed=True`), upload it as a private dataset "
+                   "named `aigi-family-table`, attach it and run again.\n\n**Phase B** (reviewed table attached): "
+                   "survey, benchmark, plans; publishes `aigi-plan-v1`."),
+            ("code", '''import json, pandas as pd
+SPEC_OVERRIDES = {}      # e.g. {"openfake": {"quota": {"B-fake": 12000}}}
+if FIXTURE:
+    SPEC_OVERRIDES = json.load(open(os.path.join(os.environ["AIGI_FIXTURES"], "spec_overrides.json")))
+plan_dir = PLAN_DIR or "/kaggle/working/aigi-plan-v1"
+reviewed = None if FIXTURE else jobs.find_reviewed_table()
+print("reviewed family table:", reviewed)
+res = jobs.nb0_plan(plan_dir, spec_overrides=SPEC_OVERRIDES, reviewed_table=reviewed,
+                    auto_approve=FIXTURE, publish=PUBLISH, log=LOG)
+print(res["status"])'''),
+            ("code", '''draft = pd.read_csv(os.path.join(plan_dir, "family_table_DRAFT.csv"))
+print(len(draft), "generators;", int(draft.needs_review.sum()), "flagged for review")
+# Optional time-saver: mark rule-matched rows reviewed, leave flagged rows for you to fix.
+# Still skim every row: a wrong role (train / t2 / t3) is the most likely source of leakage.
+flagged = jobs.approve_unflagged(os.path.join(plan_dir, "family_table_DRAFT.csv"),
+                                 os.path.join(plan_dir, "family_table_REVIEWED_partial.csv"))
+print(len(flagged), "rows still need a decision (family, base, vae, role, reviewed=True)")
+flagged.head(60)'''),
+            ("code", '''if res["status"] == "planned":
+    p = res["plan"]
+    print(json.dumps(p["bench"], indent=1))
+    print(json.dumps(p["costs"], indent=1))
+    print("DDA:", {k: v for k, v in p["dda"].items() if k != "part_urls" and k != "peek_names"})
+    print("watermark model:", p["watermark"])'''),
+        ],
+    },
+    "nb1_openfake": {"title": "NB-1 · Ingest OpenFake", "time": "~2-3 h",
+                     "inputs": "Attach `aigi-plan-v1`.", "fn": "nb1_openfake", "slug": "aigi-src-openfake"},
+    "nb2_cf": {"title": "NB-2 · Ingest Community Forensics", "time": "~2-3 h",
+               "inputs": "Attach `aigi-plan-v1`.", "fn": "nb2_cf", "slug": "aigi-src-cf"},
+    "nb3_reals": {"title": "NB-3 · Ingest Open Images, WikiArt, GenImage-tiny", "time": "~1.5-3 h",
+                  "inputs": "Attach `aigi-plan-v1`, `tiny-genimage`, the WikiArt mirror (`wikiart`).",
+                  "fn": "nb3_reals", "slug": "aigi-src-reals"},
+    "nb4_pairs": {"title": "NB-4 · Ingest aligned pairs (DDA stream, B-Free range reads)", "time": "~2-3 h",
+                  "inputs": "Attach `aigi-plan-v1`, `coco-2017-dataset`. Needs ~20 GB scratch for the pair spool.",
+                  "fn": "nb4_pairs", "slug": "aigi-src-pairs"},
+    "nb5_eval": {"title": "NB-5 · Evaluation sets (original bytes)", "time": "~1-3 h",
+                 "inputs": "Attach `aigi-plan-v1` and any local evaluation sets you have (`chameleon`, `wildrf`, "
+                           "`synthwildx`, `so-fake-ood`). Each group is published as `aigi-eval-v1-<group>` and "
+                           "deleted locally before the next, so disk peaks at the largest group.",
+                 "fn": "nb5_eval", "slug": "aigi-eval-v1"},
+}
+
+
+def ingest_body(fn: str, slug: str) -> list:
+    return [
+        ("code", f'''out_dir = os.path.join(OUT_ROOT, "{slug}") if OUT_ROOT else None
+aenv.preflight(aenv.load_env(require_hf=False), log=LOG)
+res = jobs.{fn}(plan_dir=PLAN_DIR, out_dir=out_dir, publish=PUBLISH, log=LOG)
+print("complete:", res["complete"], "| GB:", res["gb"])'''),
+        ("md", "If `complete` is False the 11-hour watchdog stopped the run cleanly: **re-run the notebook** "
+               "(attach this notebook's previous output if the session ended) and it resumes from the last "
+               "committed shard. Drop reasons per source are in the `*.drops.parquet` files."),
+        ("code", '''import json
+summ = res.get("summaries") or {g: r for g, r in res.get("groups", {}).items()}
+print(json.dumps({k: {kk: v.get(kk) for kk in ("complete", "counts", "drops", "elapsed_s", "failed_sources")}
+                  for k, v in summ.items() if not k.startswith("_") and isinstance(v, dict)},
+                 indent=1, default=str)[:6000])'''),
+    ]
+
+
+def build_nb(name: str, d: dict) -> nbf.NotebookNode:
+    nb = nbf.v4.new_notebook()
+    nb.metadata = {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+                   "language_info": {"name": "python"}}
+    cells = [nbf.v4.new_markdown_cell(
+        f"# {d['title']}\n\n**Expected time:** {d['time']}  \n**Inputs:** {d['inputs']}  \n"
+        "**Run as:** *Save Version → Save & Run All (Commit)*, Internet ON, no accelerator.")]
+    cells.append(nbf.v4.new_code_cell(SETUP.replace("__NB_NAME__", name)))
+    body = d.get("body") or ingest_body(d["fn"], d["slug"])
+    for kind, src in body:
+        cells.append(nbf.v4.new_markdown_cell(src) if kind == "md" else nbf.v4.new_code_cell(src))
+    nb.cells = cells
+    return nb
+
+
+NB6 = {
+    "title": "NB-6 · Merge, verify, report",
+    "time": "~1.5-2 h + ~30 min human spot check",
+    "inputs": "Attach `aigi-plan-v1`, `aigi-src-openfake`, `aigi-src-cf`, `aigi-src-reals`, `aigi-src-pairs` and "
+              "every `aigi-eval-v1-*` dataset.",
+    "body": [
+        ("code", '''import json
+inputs = None
+if FIXTURE:
+    inputs = {s: os.path.join(OUT_ROOT, s) for s in
+              ("aigi-src-openfake", "aigi-src-cf", "aigi-src-reals", "aigi-src-pairs", "aigi-eval-v1")}
+out_dir = os.path.join(OUT_ROOT, "aigi-manifest-v1") if OUT_ROOT else None
+res = jobs.nb6_merge(inputs=inputs, plan_dir=PLAN_DIR, out_dir=out_dir, publish=PUBLISH,
+                     probe_per_block=400 if FIXTURE else 6000, log=LOG)
+print(json.dumps(res.get("drop_reasons_by_label", {}), indent=1))
+print("blocking gates failed:", res["blocking_failed"])'''),
+        ("code", '''from IPython.display import Markdown, Image as IPImage, display
+display(Markdown(open(os.path.join(res["out"], "REPORT.md")).read()[:20000]))'''),
+        ("md", "**D10 human spot check:** open every sheet below. Under 3% of crops may look wrong "
+               "(junk, mislabelled, watermark, text-only). Then set `HUMAN_OK = True` and run the last cell."),
+        ("code", '''sheets = sorted(glob.glob(os.path.join(res["out"], "contact_sheets", "*.png")))
+for s in sheets[:40]:
+    print(os.path.basename(s)); display(IPImage(filename=s, width=480))'''),
+        ("code", '''HUMAN_OK = False      # <- set True after looking at every contact sheet
+if PUBLISH:
+    jobs.publish_manifest(res["out"], human_ok=HUMAN_OK)
+else:
+    print("fixture run: not publishing")'''),
+    ],
+}
+
+
+def main() -> None:
+    for name, d in NBS.items():
+        nbf.write(build_nb(name, d), os.path.join(HERE, f"{name}.ipynb"))
+    nbf.write(build_nb("nb6_merge", NB6), os.path.join(HERE, "nb6_merge.ipynb"))
+    print("wrote", len(NBS) + 1, "notebooks")
+
+
+if __name__ == "__main__":
+    main()

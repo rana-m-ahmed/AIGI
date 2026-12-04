@@ -1,0 +1,243 @@
+"""NB-0 logic: metadata-only indexing, the generator-to-family table, the row-group-first
+planner, the real-format survey and the throughput benchmark."""
+from __future__ import annotations
+
+import hashlib
+import heapq
+import re
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Iterable
+
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+
+T2_FAMILIES = ("Midjourney", "DALL-E/GPT-image")
+
+
+def prompt_key(p: object) -> str:
+    """Normalised prompt fingerprint used by gate 15 (prompt overlap with T2/T3)."""
+    if not isinstance(p, str) or not p.strip():
+        return ""
+    s = re.sub(r"[^a-z0-9]+", " ", p.lower()).strip()
+    return hashlib.sha1(s.encode()).hexdigest()[:16] if s else ""
+
+
+# ------------------------------------------------------------------ indexing
+
+def index_files(fs, files: list[str], meta_cols: list[str], *, threads: int = 8,
+                open_kw: dict | None = None, log: Callable[[str], None] = print) -> pd.DataFrame:
+    """Read Parquet footers + small metadata columns only. Adds path, rg, row (file-level),
+    rg_rows, rg_bytes. Fails loudly, with the real schema, if a column is missing."""
+    open_kw = open_kw or {}
+
+    def one(path: str) -> pd.DataFrame:
+        with fs.open(path, "rb", **open_kw) as f:
+            pf = pq.ParquetFile(f, pre_buffer=True)
+            names = pf.schema_arrow.names
+            missing = [c for c in meta_cols if c not in names]
+            if missing:
+                raise KeyError(f"{path}: columns {missing} not in schema {names}")
+            md = pf.metadata
+            parts, off = [], 0
+            for rg in range(md.num_row_groups):
+                n = md.row_group(rg).num_rows
+                df = pf.read_row_group(rg, columns=meta_cols).to_pandas()
+                df["path"], df["rg"] = path, rg
+                df["row"] = np.arange(off, off + n)
+                df["rg_rows"], df["rg_bytes"] = n, md.row_group(rg).total_byte_size
+                parts.append(df)
+                off += n
+            return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+    out = []
+    with ThreadPoolExecutor(threads) as ex:
+        for i, df in enumerate(ex.map(one, files)):
+            out.append(df)
+            if (i + 1) % 20 == 0:
+                log(f"  indexed {i + 1}/{len(files)} files")
+    return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
+
+
+def unique_values(fs, files: list[str], col: str, *, threads: int = 8, open_kw: dict | None = None) -> set:
+    open_kw = open_kw or {}
+
+    def one(path: str) -> set:
+        with fs.open(path, "rb", **open_kw) as f:
+            return set(pq.ParquetFile(f, pre_buffer=True).read(columns=[col]).column(0).to_pylist())
+    s: set = set()
+    with ThreadPoolExecutor(threads) as ex:
+        for part in ex.map(one, files):
+            s |= part
+    return s
+
+
+def sample_files(files: list[str], frac: float, seed: int) -> list[str]:
+    if frac >= 1:
+        return list(files)
+    rng = np.random.default_rng(seed)
+    k = max(1, int(round(len(files) * frac)))
+    return sorted(rng.choice(sorted(files), size=k, replace=False).tolist())
+
+
+# ------------------------------------------------------------------ family table
+
+_RULES: list[tuple[str, str, str, object]] = [
+    # (regex, family, base model, VAE-or-not). Order matters: first match wins.
+    (r"openjourney|midjourney-?style|mdjrny", "SD1.x/2.x", "sd1", True),   # SD fine-tunes, NOT Midjourney
+    (r"midjourney|\bmj[-_ ]?v?\d", "Midjourney", "midjourney", None),
+    (r"gpt[-_ ]?image|gpt[-_ ]?4o|dall[-_ ·]?e|dalle", "DALL-E/GPT-image", "openai", None),
+    (r"flux", "FLUX", "flux", True),
+    (r"sd[-_ ]?3|stable[-_ ]?diffusion[-_ ]?3", "SD3/3.5", "sd3", True),
+    (r"sdxl|xl[-_ ]?base|xl[-_ ]?turbo|playground|pony", "SDXL", "sdxl", True),
+    (r"stable[-_ ]?diffusion|\bsd[-_ ]?(v)?(1|2)|\bsd[-_]?\d\.\d|runwayml|compvis|wukong", "SD1.x/2.x", "sd1", True),
+    (r"imagen|gemini|nano[-_ ]?banana", "Imagen/Gemini", "google", False),
+    (r"biggan|stylegan|progan|gigagan|\bgan\b|cyclegan|stargan", "GAN", "gan", False),
+    (r"llamagen|\bvar\b|janus|infinity|autoregressive|emu3|lumina[-_ ]?mgpt|vqgan|vqdm|parti", "autoregressive", "ar", False),
+    (r"\badm\b|glide|guided[-_ ]?diffusion|dit\b|deepfloyd|if[-_ ]i", "pixel-diffusion", "pixel", False),
+    (r"pixart|hunyuan|kandinsky|wurstchen|kolors|sana|cogview|lumina|qwen[-_ ]?image|hidream|z[-_ ]?image",
+     "other-latent", "other", True),
+    (r"ideogram|recraft|leonardo|firefly|seedream|grok|aurora|reve", "closed-other", "closed", None),
+]
+
+
+def suggest_family(gen: str) -> tuple[str, str, object, bool]:
+    g = str(gen).lower()
+    for rx, fam, base, vae in _RULES:
+        if re.search(rx, g):
+            return fam, base, vae, vae is None
+    return "unknown", "unknown", None, True
+
+
+def family_table(gens: pd.DataFrame, t3_gens: set[str]) -> pd.DataFrame:
+    """gens: columns source, gen, n. Produces the DRAFT table a person must review."""
+    rows = []
+    for r in gens.itertuples(index=False):
+        fam, base, vae, needs = suggest_family(r.gen)
+        # T3 membership wins: e.g. midjourney-7 is test-only, so it stays out of T2 and training
+        role = "t3" if r.gen in t3_gens else ("t2" if fam in T2_FAMILIES else "train")
+        if fam == "unknown":
+            role = "excluded"
+        rows.append({"source": r.source, "gen": r.gen, "n_indexed": int(r.n), "family": fam,
+                     "base": base, "vae": vae, "role": role, "needs_review": bool(needs),
+                     "reviewed": False, "note": ""})
+    df = pd.DataFrame(rows).sort_values(["needs_review", "family", "gen"], ascending=[False, True, True])
+    return df.reset_index(drop=True)
+
+
+def load_reviewed_table(path: str) -> pd.DataFrame:
+    df = pd.read_csv(path)
+    req = {"source", "gen", "family", "base", "vae", "role", "reviewed"}
+    if not req <= set(df.columns):
+        raise ValueError(f"family table missing columns {req - set(df.columns)}")
+    if not df["reviewed"].astype(str).str.lower().isin(["true", "1", "yes"]).all():
+        bad = df.loc[~df["reviewed"].astype(str).str.lower().isin(["true", "1", "yes"]), "gen"].head(10).tolist()
+        raise ValueError(f"family table has unreviewed rows (e.g. {bad}); review every row, "
+                         "set reviewed=True, and re-upload before ingesting")
+    if not df["role"].isin(["train", "t2", "t3", "excluded"]).all():
+        raise ValueError("role must be one of train/t2/t3/excluded")
+    if df.duplicated(["source", "gen"]).any():
+        raise ValueError("duplicate (source, gen) rows in family table")
+    return df
+
+
+# ------------------------------------------------------------------ planner
+
+def plan_greedy(idx: pd.DataFrame, need: int, *, cap_gen: int, cap_base: int | None = None,
+                seed: int = 0, gen_col: str = "gen", base_col: str | None = "base") -> pd.DataFrame:
+    """Row-group-first selection. Picks row groups in order of how many still-allowed rows they
+    add (lazy greedy with a heap), then rows inside them, honouring per-generator and
+    per-base-model caps. Returns selected rows with a 'pick' order column."""
+    if need <= 0 or idx.empty:
+        return idx.iloc[:0].assign(pick=pd.Series(dtype=int))
+    rng = np.random.default_rng(seed)
+    idx = idx.assign(_r=rng.random(len(idx))).sort_values(["path", "rg", "_r"])
+    groups: dict[tuple, dict[str, list[int]]] = {}
+    for (path, rg), sub in idx.groupby(["path", "rg"], sort=True):
+        per: dict[str, list[int]] = defaultdict(list)
+        for i, g in zip(sub.index, sub[gen_col]):
+            per[g].append(i)
+        groups[(path, rg)] = per
+    base_of = ({k: v for k, v in idx[base_col].items()
+                if v is not None and not (isinstance(v, float) and v != v) and str(v) not in ("", "None", "nan")}
+               if base_col and base_col in idx else {})          # NaN/None = no base cap
+    taken_gen: Counter = Counter()
+    taken_base: Counter = Counter()
+
+    def score(per: dict[str, list[int]]) -> int:
+        return sum(min(len(v), max(0, cap_gen - taken_gen[g])) for g, v in per.items())
+
+    heap = [(-score(per), i, key) for i, (key, per) in enumerate(groups.items())]
+    heapq.heapify(heap)
+    chosen: list[int] = []
+    while heap and len(chosen) < need:
+        neg, i, key = heapq.heappop(heap)
+        s = score(groups[key])
+        if s == 0:
+            continue
+        if heap and s < -heap[0][0]:           # stale score: push back with the true value
+            heapq.heappush(heap, (-s, i, key))
+            continue
+        for g in sorted(groups[key]):
+            for ridx in groups[key][g]:
+                if len(chosen) >= need or taken_gen[g] >= cap_gen:
+                    break
+                b = base_of.get(ridx)
+                if cap_base is not None and b is not None and taken_base[b] >= cap_base:
+                    continue
+                chosen.append(ridx)
+                taken_gen[g] += 1
+                if b is not None:
+                    taken_base[b] += 1
+        groups.pop(key)
+    out = idx.loc[chosen].drop(columns=["_r"]).copy()
+    out["pick"] = np.arange(len(out))
+    return out
+
+
+def plan_cost(plan: pd.DataFrame) -> dict:
+    """Bytes that will actually be fetched: every touched row group's image column (upper
+    bound: total_byte_size of the row group)."""
+    rg = plan.drop_duplicates(["path", "rg"])
+    return {"rows": int(len(plan)), "row_groups": int(len(rg)),
+            "files": int(plan["path"].nunique()),
+            "est_bytes_read": int(rg["rg_bytes"].sum()) if "rg_bytes" in rg else None,
+            "rows_per_rg": float(len(plan) / max(1, len(rg)))}
+
+
+def split_by_hash(df: pd.DataFrame, key_col: str, counts: dict[str, int]) -> dict[str, pd.DataFrame]:
+    """Deterministic, EXACT split into named parts (e.g. B-reals vs A-reals): rows are ordered
+    by a hash of the key, then cut into consecutive blocks of the requested sizes. If there
+    are fewer rows than requested, every part shrinks proportionally."""
+    order = df.assign(_h=df[key_col].map(lambda k: hashlib.sha1(str(k).encode()).hexdigest())).sort_values("_h")
+    tot = sum(counts.values())
+    scale = min(1.0, len(order) / tot) if tot else 0.0
+    out, pos = {}, 0
+    names = list(counts)
+    for i, name in enumerate(names):
+        n = int(round(counts[name] * scale)) if i < len(names) - 1 else len(order) - pos if scale < 1 else counts[name]
+        out[name] = order.iloc[pos:pos + n].drop(columns="_h")
+        pos += n
+    return out
+
+
+# ------------------------------------------------------------------ survey / benchmark
+
+def format_distribution(surveys: Iterable[dict], weights: dict[str, float] | None = None) -> list[list]:
+    """surveys: dicts with source, fmt, qf, sub, lossless. Returns [[qf|None, sub|None, w], ...]
+    where each source contributes in proportion to `weights` (its share of the block's reals)."""
+    by_src: dict[str, list[dict]] = defaultdict(list)
+    for s in surveys:
+        by_src[s["source"]].append(s)
+    acc: Counter = Counter()
+    for src, lst in by_src.items():
+        w = (weights or {}).get(src, 1.0) / len(lst)
+        for s in lst:
+            if s.get("fmt") in ("JPEG", "MPO") and s.get("qf") is not None:
+                acc[(int(s["qf"]), s.get("sub"))] += w
+            elif s.get("lossless"):
+                acc[(None, None)] += w
+            # lossy non-JPEG reals (rare) carry no usable JPEG history: ignored
+    tot = sum(acc.values()) or 1.0
+    return [[q, sb, round(v / tot, 6)] for (q, sb), v in sorted(acc.items(), key=lambda kv: (kv[0][0] is None, kv[0][0] or 0, kv[0][1] or 0))]

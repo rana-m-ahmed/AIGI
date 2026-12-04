@@ -1,0 +1,87 @@
+"""Source specification: every repo, column name, quota and rule the notebooks use.
+Notebooks may override any key before calling a job. Quotas are TARGETS after all gates;
+candidates are derived from them using NB-0's measured pass rates."""
+from __future__ import annotations
+
+import copy
+
+SPEC: dict = {
+    "plan_dataset": "aigi-plan-v1",
+    "pass_rate_default": 0.85,
+    "allow_no_watermark_model": False,     # True only if you accept stock watermarks on reals
+    "overproduce": 1.10,
+    "openfake": {
+        "repo": "ComplexDataLab/OpenFake",
+        "train_glob": "core/train-*.parquet",
+        "test_glob": "core/test-*.parquet",
+        "civitai_glob": "supplement/civitai/**/*.parquet",
+        "reddit_glob": "reddit/test-*.parquet",
+        "train_index_frac": 0.15,
+        "civitai_index_frac": 0.30,
+        "cols": {"img": "image", "gen": "model", "label": "label", "sha": "image_sha256",
+                 "prompt": "prompt", "date": "release_date"},
+        "real_label": "real",
+        "real_models_allowed": ["laion"],      # Pexels reals are 2023 and 20-27 MP: excluded
+        "real_date_max": "2022-06-01",
+        "quota": {"B-fake": 12000, "civitai-fake": 3000, "B-real": 15000, "A-win": 7000,
+                  "R-real": 1000, "T2-real": 4000, "T2-fake-per-family": 2500,
+                  "T3-fake-per-gen": 1500, "T3-real": 3000, "T3-reddit": 6000},
+    },
+    "cf": {
+        "repo": "OwensLab/CommunityForensics-Small",
+        "glob": "data/*.parquet",
+        "cols": {"img": "image_data", "gen": "model_name", "label": "label", "arch": "architecture",
+                 "subset": "subset", "real_src": "real_source", "nsfw": "nsfw_flag", "fmt": "format"},
+        "cap_gen": 20, "cap_base": 1500,
+        "ffhq_max_share": 0.20,
+        "vision_rcal_regex": "vision",
+        "quota": {"B-fake": 25000, "B-real": 5000, "R-real": 2000},
+    },
+    "openimages": {
+        "quota": {"B-real": 20000, "A-win": 8000, "C-win": 2500, "R-social": 1000},
+        "id_hash_frac": 0.03,             # share of the train ID list sampled (deterministic)
+    },
+    "wikiart": {"slug": "wikiart", "quota": {"B-real": 5000, "R-real": 1000},
+                "glob": "**/*.jpg"},
+    "genimage": {"slug": "tiny-genimage", "quota": {"B-fake": 5000},
+                 "keep_generators": ["stable_diffusion_v_1_4", "stable_diffusion_v_1_5", "wukong",
+                                     "adm", "glide", "vqdm"],
+                 "fake_dir_regex": r"(?:^|/)(ai|fake|1_fake)(?:/|$)"},
+    "coco": {"slug": "coco-2017-dataset", "train_glob": "**/train2017/*.jpg"},
+    "dda": {"repo": "Junwei-Xi/DDA-Training-Set",
+            "parts": [f"DDA-Training-Set_split.z{i:02d}" for i in range(1, 11)] + ["DDA-Training-Set_split.zip"],
+            "total_pairs_hint": 118000,
+            "real_regex": r"(?:^|/)(real|0_real|coco)(?:/|$)",
+            "fake_regex": r"(?:^|/)(fake|1_fake|recon|rec)(?:/|$)",
+            "quota": {"A-pair": 25000}},
+    "bfree": {"real_zip_regex": r"real", "origbg_regex": r"orig_?bg",
+              "mask_zip_regex": r"mask", "skip_zip_regex": r"^$",
+              "quota": {"C-pair": 12500}, "origbg_share": 0.5},
+    "eval": {
+        "evalgen": {"repo": "Junwei-Xi/EvalGEN", "file": "EvalGEN.zip", "seen_family_regex": "flux",
+                    "real_q": 96},
+        "aigi_now": {"repo": "Gaffeyzz/AIGI-Now", "file": "AIGI-Now.tar.gz"},
+        "aigibench": {"repo": "HorizonTEL/AIGIBench", "files": ["test/SocialRF.zip", "test/CommunityAI.zip"]},
+        "local_sets": {   # Kaggle datasets you attach (slug -> label rules)
+            "chameleon": {"real_regex": r"(?:^|/)(0_real|real)(?:/|$)", "fake_regex": r"(?:^|/)(1_fake|fake|ai)(?:/|$)"},
+            "wildrf": {"real_regex": r"(?:^|/)(0_real|real)(?:/|$)", "fake_regex": r"(?:^|/)(1_fake|fake)(?:/|$)"},
+            "synthwildx": {"real_regex": r"(?:^|/)(real)(?:/|$)", "fake_regex": r"(?:^|/)(fake|dalle|midjourney|firefly)(?:/|$)"},
+            "so-fake-ood": {"real_regex": r"(?:^|/)(real)(?:/|$)", "fake_regex": r"(?:^|/)(fake)(?:/|$)"},
+        },
+        "max_per_set": 20000,
+    },
+}
+
+
+def spec(overrides: dict | None = None) -> dict:
+    s = copy.deepcopy(SPEC)
+
+    def merge(a: dict, b: dict) -> None:
+        for k, v in b.items():
+            if isinstance(v, dict) and isinstance(a.get(k), dict):
+                merge(a[k], v)
+            else:
+                a[k] = v
+    if overrides:
+        merge(s, overrides)
+    return s
