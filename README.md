@@ -5,6 +5,8 @@ Kaggle CPU notebooks. Seven notebooks turn ~300K candidate images from 10+ sourc
 ~220K verified training crops (lossless WebP, 256 px) plus untouched evaluation sets, with
 every image passing 15 per-image gates and the dataset passing 12 dataset-level gates.
 
+**Documentation:** start at [docs/index.md](docs/index.md); AI agents: [AGENTS.md](AGENTS.md).
+
 ## Repository layout
 
 ```
