@@ -1,4 +1,4 @@
-"""Executes the seven generated notebooks, in order, with a real Jupyter kernel against the
+"""Executes the ten generated notebooks, in order, with a real Jupyter kernel against the
 fixture world (local HTTP server + local parquet), exactly as Kaggle would run them."""
 import json
 import os
@@ -27,7 +27,8 @@ def test_all_notebooks_execute_in_order(tmp_path):
     os.environ.update(env)
     executed = []
     try:
-        for name in ("nb0_plan", "nb1_openfake", "nb2_cf", "nb3_reals", "nb4_pairs", "nb5_eval", "nb6_merge"):
+        for name in ("nb0_plan", "nb1_openfake", "nb2_cf", "nb3_reals", "nb4_pairs", "nb5_eval", "nb6_merge",
+                     "nb7_generate", "nb8_train", "nb9_evaluate"):
             nb = nbformat.read(os.path.join(ROOT, "notebooks", f"{name}.ipynb"), as_version=4)
             NotebookClient(nb, timeout=1200, kernel_name="python3",
                            resources={"metadata": {"path": str(tmp_path)}}).execute()
@@ -35,7 +36,10 @@ def test_all_notebooks_execute_in_order(tmp_path):
             executed.append(name)
     finally:
         info["srv"].shutdown()
-    assert len(executed) == 7
+    assert len(executed) == 10
+    assert os.path.exists(os.path.join(out_root, "aigi-gen-v1", "gen_index.parquet"))
+    assert os.path.exists(os.path.join(out_root, "aigi-train-dinov3l-lora", "final_ema.pt"))
+    assert os.path.exists(os.path.join(out_root, "aigi-eval-report", "EVAL.md"))
     gates = json.load(open(os.path.join(out_root, "aigi-manifest-v1", "gates.json")))
     print(json.dumps(gates["gates"], indent=1))
     assert gates["blocking_failed"] == [], gates["blocking_failed"]

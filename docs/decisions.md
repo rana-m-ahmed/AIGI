@@ -14,6 +14,14 @@
 | D-09 | Watermark gate required on Kaggle | stock watermarks only on reals = label shortcut |
 | D-10 | Rotated Open Images excluded | rotation direction not reliably documented |
 | D-11 | Install package `--no-deps` at pinned commit | never alter Kaggle's numpy/pandas/torch |
+| D-12 | DINOv3-L + LoRA is the strong baseline, not the claimed novelty | crowded in 2026 (ARA, FOX, CuRe, LEGO); contribution = nuisance-null data + condition-conditional thresholds |
+| D-13 | Multi-VAE generation kept as an ablation | DDA ablation: no significant gain; M²EA already published |
+| D-14 | Generated pairs reuse `aigi_ingest._pair` (`prescaled`) | one implementation of gates/crops/dedup; no Part-2 drift |
+| D-15 | Fake JPEG history rebuilt in the original MCU phase before the Part-1 rescale | a fresh aligned JPEG on a rescaled window would be a fake-only grid |
+| D-16 | Mondrian (per-condition) split-conformal thresholds from R-cal reals | global thresholds only bound the pooled FPR; JPEG/low-res reals get over-flagged |
+| D-17 | Fresh torchrun relaunch instead of `--max_restarts` | in-place re-rendezvous failed after a worker exit in testing |
+| D-18 | Native-resolution aligned crops at evaluation, no resize | resize erases traces and reintroduces size shortcuts (Chameleon width shortcut) |
+| D-19 | Checkpoints hold trainable tensors only | a few MB; fits /kaggle/working and loads fast |
 
 ## Defects found and fixed (do not reintroduce)
 | Version | Defect | Fix |
@@ -30,3 +38,5 @@
 | v2 | >50 top-level files per dataset | per-prefix subfolders |
 | v2 | Eval images with alpha dropped | lenient alpha for originals |
 | v2 | Watermark gate silently skippable | required on Kaggle |
+| v2.1 | Gen pairs: real member recorded as lossless (window webp) → D3 saw a fake-only JPEG | record the window's source history on the real (`window_qf`) |
+| v2.1 | TTA crop origin clamped to an unaligned edge | clamp to the last 8-aligned position |

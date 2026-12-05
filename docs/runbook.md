@@ -28,3 +28,18 @@ Secrets (every notebook): `GITHUB_TOKEN` (read-only Contents on this repo), `HF_
 | D7 FAIL | leakage | fix family table roles; re-run NB-0 phase B and affected sources |
 | install fails | token/commit | tick GITHUB_TOKEN for the notebook; verify COMMIT exists |
 | "code differs from plan" warning | different COMMIT across notebooks | pin the same SHA everywhere |
+
+## Parts 2–3 (GPU, after `aigi-manifest-v1` is published)
+
+| # | Notebook | Accelerator | Attach | Output |
+|---|---|---|---|---|
+| 7 | `nb7_generate` | GPU T4 ×2 | `aigi-manifest-v1`, `aigi-plan-v1`, `aigi-src-openfake`, `aigi-src-reals` | `aigi-gen-v1` (published only if no blocking gate failed) |
+| 8 | `nb8_train` | GPU T4 ×2 | `aigi-manifest-v1`, `aigi-gen-v1`, all `aigi-src-*`; from session 2 its own previous output | `aigi-train-<NAME>` in /kaggle/working |
+| 9 | `nb9_evaluate` | GPU T4 ×2 | `aigi-manifest-v1`, all `aigi-eval-v1-*` and `aigi-src-*`, NB-8 output(s) | `aigi-eval-report` |
+
+- Secrets as in Part 1; `HF_TOKEN` must belong to an account that accepted the DINOv3 licence.
+- NB-8 first session: pre-flight writes `preflight.json` (fp32 level, micro-batch, img/s, sessions
+  needed). Continue in later sessions by attaching the previous version's output; set `NAME` the same.
+- Stop a run early: create `/kaggle/working/aigi-train-<NAME>/STOP` (it stops at the next flag sync
+  with a checkpoint).
+- NB-9: model selection on T2 only. Set `REPORT_T3 = True` once for the final numbers.

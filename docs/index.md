@@ -1,8 +1,9 @@
 # aigi-ingest · documentation index
 
-Part 1 (data acquisition + preprocessing) of a generalizable AI-generated-image detector.
-Seven Kaggle CPU notebooks turn ~300K candidate images from 10+ sources into ~220K verified
-256 px training crops plus untouched evaluation sets. Version **2.0.0**.
+A generalizable AI-generated-image detector built on Kaggle. **Part 1** (`aigi_ingest`, NB-0…NB-6,
+CPU): ~300K candidate images from 10+ sources become ~220K verified 256 px training crops plus
+untouched evaluation sets. **Parts 2–3** (`aigi_train`, NB-7…NB-9, GPU T4 ×2): aligned-pair
+generation, DDP LoRA fine-tuning, real-only condition-calibrated evaluation. Version **2.1.0**.
 
 ## Read in this order
 
@@ -16,6 +17,7 @@ Seven Kaggle CPU notebooks turn ~300K candidate images from 10+ sources into ~22
 | [runbook.md](runbook.md) | run the notebooks on Kaggle, resume, recover |
 | [development.md](development.md) | test, debug, add a source/gate/notebook |
 | [decisions.md](decisions.md) | know why something is the way it is (and the bugs already fixed) |
+| [training.md](training.md) | work on Parts 2–3: generation, training, evaluation (`aigi_train`) |
 
 ## Repository map
 
@@ -43,12 +45,17 @@ aigi_ingest/
   merge.py       377  load_manifests, global_dedup, trim_to_quota, run_probes, features,
                       verify_integrity, pairs_intact, contact_sheet, write_report, Gate
   jobs.py       1377  notebook entry points nb0_plan … nb6_merge + helpers (see below)
+aigi_train/                Parts 2-3 (module map in training.md)
+  config.py tario.py data.py model.py train.py ckpt.py audit.py gen.py
+  conformal.py evaluate.py features.py jobs.py testing.py
 notebooks/
   build_notebooks.py  GENERATOR (SETUP cell + per-notebook bodies). Run it after edits.
-  nb0_plan … nb6_merge.ipynb   generated; thin wrappers over jobs.*
+  nb0_plan … nb6_merge.ipynb   generated; CPU; thin wrappers over aigi_ingest.jobs.*
+  nb7_generate nb8_train nb9_evaluate.ipynb   generated; GPU; wrappers over aigi_train.jobs.*
 tests/
   conftest.py fixtures.py run_e2e.py   synthetic images, fixture world + local Range HTTP server
   test_core.py test_pipeline.py test_sources.py test_shortcuts.py test_v2.py test_notebooks.py
+  test_train.py   aigi_train units + CPU/gloo 2-rank end-to-end (OOM/NaN fault injection)
 docs/                      this folder
 ```
 
@@ -64,6 +71,9 @@ docs/                      this folder
 | `nb5_eval(...)` | NB-5 | OpenFake T2/T3, EvalGEN, AIGI-Now, AIGIBench, local sets | `aigi-eval-v1-<group>` ×4 |
 | `nb6_merge(inputs, plan_dir, out_dir, log, publish, integrity_frac, eval_integrity_frac, probe_per_block)` | NB-6 | all of the above | `aigi-manifest-v1` via `publish_manifest(out, human_ok=True)` |
 
+Parts 2–3 (`aigi_train.jobs`): `nb7_generate` → `aigi-gen-v1`; `nb8_train` → `aigi-train-<name>`
+(resumable across sessions); `nb9_evaluate` → `aigi-eval-report`; `e2_bias_probe` (experiment E2).
+
 Helpers: `load_plan` (+`_plan_id`, code-version check), `plan_df`, `_run_jobs`/`_run_source`
 (per-prefix subfolders, cross-session resume), `_finish` (self-check + publish), `make_logger`,
 `find_reviewed_table`, `approve_unflagged`, `_quotas` (NB-6 strata→quota).
@@ -72,8 +82,8 @@ Helpers: `load_plan` (+`_plan_id`, code-version check), `plan_df`, `_run_jobs`/`
 
 ```bash
 pip install -e ".[full]" pytest nbclient nbformat ipykernel   # local dev
-pytest -q -m "not slow"          # 41 tests, ~20 s
-pytest -q                        # 43 tests, ~6 min (statistical + all 7 notebooks e2e)
+pytest -q -m "not slow"          # 58 tests, ~30 s
+pytest -q                        # 62 tests, ~25 min (statistical, CPU training e2e, all 10 notebooks)
 python tests/run_e2e.py /tmp/fx  # all jobs on the fixture world, prints gate results
 python notebooks/build_notebooks.py   # regenerate notebooks after editing the generator
 ```
@@ -84,4 +94,6 @@ Block A = aligned real/VAE-reconstruction pairs · Block B = generator diversity
 partial edits/inpaints · R-cal = real-only threshold calibration set · T2 = selection set
 (Midjourney + DALL·E/GPT-image families held out of training) · T3 = final in-the-wild hold-out ·
 window = ≤512 px real kept for Part-2 GPU generation · stratum = `<block>-<label|kind>-<source>` ·
-group = one image or one pair (`group_id`) · plan_id = sha1 of plan.json.
+group = one image or one pair (`group_id`) · plan_id = sha1 of plan.json · unit = one crop position
+(single crop or real+fake pair) in training · cond = test-time-observable condition (format, QF band,
+subsampling, resolution band) · Mondrian = per-condition conformal threshold.
