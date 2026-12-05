@@ -1,4 +1,5 @@
-"""Generates the seven Kaggle notebooks (run: python notebooks/build_notebooks.py)."""
+"""Generates the ten Kaggle notebooks (run: python notebooks/build_notebooks.py).
+NB-0..6: data (CPU). NB-7..9: generation, training, evaluation (GPU T4 x2)."""
 from __future__ import annotations
 
 import os
@@ -8,7 +9,7 @@ import nbformat as nbf
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 SETUP = r'''# ---- SETUP (identical in every notebook) -----------------------------------------------
-# Kaggle settings for this notebook: Accelerator = None (CPU), Internet = ON, Persistence = files.
+# Kaggle settings for this notebook: Accelerator = __ACCEL__, Internet = ON, Persistence = files.
 # Secrets (Add-ons > Secrets, tick each for this notebook):
 #   GITHUB_TOKEN     fine-grained, read-only "Contents" on the private aigi-ingest repo
 #   HF_TOKEN         Hugging Face read token (DINOv3/AIGI-Now terms accepted on the website)
@@ -56,7 +57,7 @@ if not FIXTURE:
         whl = sorted(f for f in list_repo_files(HF_WHEEL_REPO, token=os.environ.get("HF_TOKEN")) if f.endswith(".whl"))[-1]
         _pip(["--no-deps", "--force-reinstall", hf_hub_download(HF_WHEEL_REPO, whl, token=os.environ.get("HF_TOKEN"))])
     # extras only, no dependency resolution: Kaggle's numpy/pandas/torch stay untouched
-    _pip(["--no-deps", "stream-unzip", "stream-inflate", "pycryptodome", "invisible-watermark", "PyWavelets"])
+    _pip(["--no-deps", *__EXTRAS__])
     # record the EXACT commit that was installed (a branch name like "main" is not reproducible)
     import json as _json
     from importlib.metadata import distribution
@@ -72,7 +73,7 @@ if not FIXTURE:
             print(f"NOTE: secret {_k} missing: outputs cannot be published automatically")
 
 import importlib, aigi_ingest
-from aigi_ingest import jobs, env as aenv
+from aigi_ingest import jobs, env as aenv__TRAIN_IMPORT__
 print("aigi_ingest", aigi_ingest.__version__, "| code", os.environ.get("AIGI_CODE_VERSION", "local"),
       "| fixture" if FIXTURE else "| kaggle")
 PLAN_DIR = os.environ.get("AIGI_PLAN_DIR")          # None on Kaggle: the attached aigi-plan-v1 is used
@@ -154,14 +155,28 @@ print(json.dumps({k: {kk: v.get(kk) for kk in ("complete", "counts", "drops", "e
     ]
 
 
+CPU_EXTRAS = ["stream-unzip", "stream-inflate", "pycryptodome", "invisible-watermark", "PyWavelets"]
+GPU_EXTRAS = ["timm>=1.0.20"]
+
+
+def setup_cell(name: str, gpu: bool, extras: list | None = None) -> str:
+    ex = extras if extras is not None else (GPU_EXTRAS if gpu else CPU_EXTRAS)
+    return (SETUP.replace("__NB_NAME__", name)
+            .replace("__ACCEL__", "GPU T4 x2" if gpu else "None (CPU)")
+            .replace("__EXTRAS__", repr(ex))
+            .replace("__TRAIN_IMPORT__", "\nfrom aigi_train import jobs as tjobs, testing as ttest" if gpu else ""))
+
+
 def build_nb(name: str, d: dict) -> nbf.NotebookNode:
     nb = nbf.v4.new_notebook()
     nb.metadata = {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                    "language_info": {"name": "python"}}
+    gpu = d.get("gpu", False)
     cells = [nbf.v4.new_markdown_cell(
         f"# {d['title']}\n\n**Expected time:** {d['time']}  \n**Inputs:** {d['inputs']}  \n"
-        "**Run as:** *Save Version → Save & Run All (Commit)*, Internet ON, no accelerator.")]
-    cells.append(nbf.v4.new_code_cell(SETUP.replace("__NB_NAME__", name)))
+        "**Run as:** *Save Version → Save & Run All (Commit)*, Internet ON, "
+        + ("accelerator **GPU T4 x2**." if gpu else "no accelerator."))]
+    cells.append(nbf.v4.new_code_cell(setup_cell(name, gpu, d.get("extras"))))
     body = d.get("body") or ingest_body(d["fn"], d["slug"])
     for kind, src in body:
         cells.append(nbf.v4.new_markdown_cell(src) if kind == "md" else nbf.v4.new_code_cell(src))
@@ -201,11 +216,116 @@ else:
 }
 
 
+FX_ROOTS = (
+    'roots = {d: os.path.join(OUT_ROOT, d) for d in os.listdir(OUT_ROOT)} if FIXTURE else None\n'
+    'MANIFEST = os.path.join(OUT_ROOT, "aigi-manifest-v1") if FIXTURE else None   # Kaggle: found under /kaggle/input\n')
+
+NB7_RUN = FX_ROOTS + '''import torch
+print(torch.cuda.device_count(), "GPU(s)")
+OVERRIDES = {}      # e.g. {"gen": {"max_windows": 2000}} for a quick first run
+res = tjobs.nb7_generate(manifest_dir=MANIFEST, roots=roots,
+                         out_dir=os.path.join(OUT_ROOT, "aigi-gen-v1") if FIXTURE else None,
+                         plan_dir=PLAN_DIR, overrides=OVERRIDES,
+                         devices=[torch.device("cpu")] if FIXTURE else None,
+                         vae_loader=ttest.vae_stub if FIXTURE else None, publish=PUBLISH, log=LOG)
+print("complete:", res["complete"], "| files:", res["n_files"], "| blocking gates failed:", res.get("blocking_failed"))
+assert not res.get("blocking_failed"), "a blocking data gate failed: do not train on this output"'''
+
+NB7_GATES = '''import json
+print(json.dumps({k: {kk: v.get(kk) for kk in ("passed", "blocks", "acc")} for k, v in res.get("gates", {}).items()},
+                 indent=1, default=str)[:4000])'''
+
+NB8_CFG = FX_ROOTS + '''NAME = "dinov3l-lora"         # one name per experiment; resumes match on it
+OVERRIDES = {}                # E5 ablations, e.g. {"optim": {"pair_rank_weight": 0.0}} or {"model": {"head_layers": [-1]}}
+RUN_E2 = False                # frozen-backbone bias-injection probe (paper experiment E2), ~30 min on GPU 0
+if FIXTURE:
+    OVERRIDES = ttest.TINY_OVERRIDES
+    os.environ["AIGI_CPU_RANKS"] = "2"
+out_dir = os.path.join(OUT_ROOT, f"aigi-train-{NAME}") if FIXTURE else None'''
+
+NB8_E2 = '''if RUN_E2 or FIXTURE:
+    e2 = tjobs.e2_bias_probe(manifest_dir=MANIFEST, roots=roots, out_dir=out_dir or "/kaggle/working/e2",
+                             n=200 if FIXTURE else 4000,
+                             model_overrides=ttest.TINY_MODEL if FIXTURE else None, log=LOG)'''
+
+NB8_RUN = '''res = tjobs.nb8_train(manifest_dir=MANIFEST, gen_dir=os.path.join(OUT_ROOT, "aigi-gen-v1") if FIXTURE else None,
+                     roots=roots, out_dir=out_dir, overrides=OVERRIDES, name=NAME,
+                     device="cpu" if FIXTURE else None, workers=0 if FIXTURE else None, log=LOG)
+print({k: v for k, v in res.items() if k != "preflight"})
+assert res["exit_code"] == 0, "training failed: read the log above"'''
+
+NB9_RUN = FX_ROOTS + '''REPORT_T3 = bool(FIXTURE)     # True ONCE, for the final report (3 looks maximum)
+ROBUSTNESS = ("jpeg75", "resize0.5", "blur1.0", "resize0.75+jpeg75")
+MODELS = None                 # None = every final_ema.pt under /kaggle/input (two = ensemble)
+if FIXTURE:
+    MODELS = sorted(glob.glob(os.path.join(OUT_ROOT, "aigi-train-*", "final_ema.pt")))
+    ROBUSTNESS = ("jpeg75",)
+rep_dir = os.path.join(OUT_ROOT, "aigi-eval-report") if FIXTURE else "/kaggle/working/aigi-eval-report"
+res = tjobs.nb9_evaluate(model_paths=MODELS, manifest_dir=MANIFEST, roots=roots, out_dir=rep_dir,
+                         report_t3=REPORT_T3, robustness=ROBUSTNESS,
+                         pretrained=False if FIXTURE else None, log=LOG)'''
+
+NB9_SHOW = '''from IPython.display import Markdown, display
+import pandas as pd
+display(Markdown(open(os.path.join(rep_dir, "EVAL.md")).read()))
+print("Metadata-only shortcut audit (balanced accuracy ~0.5 = no format/size shortcut):")
+display(pd.DataFrame(res["nuisance_audit"]))'''
+
+GPU_NBS = {
+    "nb7_generate": {
+        "title": "NB-7 · Generate aligned pairs (Part 2)", "gpu": True,
+        "extras": GPU_EXTRAS + ["diffusers>=0.30"],
+        "time": "~3-6 h for ~30k windows (both T4s, fp32 autoencoders)",
+        "inputs": "Attach `aigi-manifest-v1`, `aigi-plan-v1` and the `aigi-src-*` datasets holding windows "
+                  "(`aigi-src-openfake`, `aigi-src-reals`).",
+        "body": [
+            ("md", "Block A windows get a full autoencoder reconstruction (aligned fake), block C windows a "
+                   "feathered local edit. The pairs then go through the **Part-1 pair pipeline** (gates, DDA JPEG "
+                   "rule, crops, dedup, atomic shards), so they obey the same invariants. Re-running resumes."),
+            ("code", NB7_RUN),
+            ("code", NB7_GATES),
+        ],
+    },
+    "nb8_train": {
+        "title": "NB-8 · Fine-tune (Part 3, DDP on both T4s)", "gpu": True,
+        "time": "one Kaggle session (~11 h) per run; re-run with the previous output attached to continue",
+        "inputs": "Attach `aigi-manifest-v1`, `aigi-gen-v1`, every `aigi-src-*` dataset and, from the second "
+                  "session on, this notebook's previous output.",
+        "body": [
+            ("md", "Pre-flight (first session only): an fp16 activation audit picks the fp32 residual level, a "
+                   "micro-batch probe sizes the batch and a throughput test gives the session budget. Training then "
+                   "runs under `torchrun` on both GPUs with checkpoints every 30 min, an 11 h watchdog, and OOM and "
+                   "hang recovery."),
+            ("code", NB8_CFG),
+            ("code", NB8_E2),
+            ("code", NB8_RUN),
+            ("md", "If `complete` is False the session budget was reached cleanly: **Save Version**, then run this "
+                   "notebook again with this version's output attached. It continues from the last checkpoint."),
+        ],
+    },
+    "nb9_evaluate": {
+        "title": "NB-9 · Evaluate (R-cal thresholds, T2, one-time T3)", "gpu": True,
+        "time": "~1-2 h (T2 + robustness grid); T3 adds ~1 h",
+        "inputs": "Attach `aigi-manifest-v1`, every `aigi-eval-v1-*` and `aigi-src-*` dataset, and the NB-8 "
+                  "output(s) (two outputs = ensemble).",
+        "body": [
+            ("md", "Thresholds come from **R-cal reals only**: global split-conformal and condition-conditional "
+                   "(Mondrian) thresholds at 5% and 1% target FPR. Model selection uses **T2 only**. Set "
+                   "`REPORT_T3 = True` once, for the final report."),
+            ("code", NB9_RUN),
+            ("code", NB9_SHOW),
+        ],
+    },
+}
+
+
 def main() -> None:
     for name, d in NBS.items():
         nbf.write(build_nb(name, d), os.path.join(HERE, f"{name}.ipynb"))
     nbf.write(build_nb("nb6_merge", NB6), os.path.join(HERE, "nb6_merge.ipynb"))
-    print("wrote", len(NBS) + 1, "notebooks")
+    for name, d in GPU_NBS.items():
+        nbf.write(build_nb(name, d), os.path.join(HERE, f"{name}.ipynb"))
+    print("wrote", len(NBS) + 1 + len(GPU_NBS), "notebooks")
 
 
 if __name__ == "__main__":

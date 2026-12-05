@@ -200,23 +200,37 @@ def _pair(item: dict) -> Result:
     sub_pair = meta.get("paired_sub", ri.subsampling)
     rj = rng_for(key, "jpeg")
     u = rj.random()
-    if fi.lossless and not meta.get("already_aligned", False) and qf_pair is not None and u < p:
+    # Part-2 pairs (aigi_train.gen) come from windows already scaled in Part 1 ("prescaled").
+    # Their JPEG matching was done upstream on the fake, in the real's original pixel grid and
+    # before the same rescale (pre_applied_qf); nothing is re-applied here.
+    prescaled = bool(meta.get("prescaled", False))
+    if prescaled:
+        if meta.get("pre_applied_qf") is not None:
+            aq, asub = int(meta["pre_applied_qf"]), meta.get("pre_applied_sub")
+    elif fi.lossless and not meta.get("already_aligned", False) and qf_pair is not None and u < p:
         fa = jpeg_reencode(fa, int(qf_pair), sub_pair)
         aq, asub = int(qf_pair), sub_pair
 
-    target = draw_scale_target(c.scale, rng_for(key, "scale"))
-    ra, f = apply_scale(ra, target)
-    fa, _ = apply_scale(fa, target)
+    target = draw_scale_target(c.scale, rng_for(key, "scale"))   # always drawn: keeps streams aligned
+    if prescaled:            # scaled once in Part 1; the recorded factor is the window's
+        target, f = None, float(meta.get("window_scale_factor", 1.0) or 1.0)
+    else:
+        ra, f = apply_scale(ra, target)
+        fa, _ = apply_scale(fa, target)
     mask = meta.get("mask_box")
-    if mask is not None:   # original coords -> trimmed -> scaled
+    if mask is not None:   # original coords -> trimmed -> scaled (prescaled: already in window coords)
         mx, my, mw, mh = mask
-        mask = [int((mx - l) * f), int((my - t) * f), max(1, int(mw * f)), max(1, int(mh * f))]
+        g = 1.0 if prescaled else f
+        mask = [int((mx - l) * g), int((my - t) * g), max(1, int(mw * g)), max(1, int(mh * g))]
     boxes = place_crops(ra, rng_for(key, "crop"), c.crop, mask_box=mask)
     if not [bb for bb in boxes if not bb.control]:
         raise GateFail("no_valid_crop")
     base = {"applied_qf": aq, "applied_sub": asub, "scale_target": target,
             "scale_factor": round(f, 5), "mask_box_scaled": mask, **rrec,
             **_info_dict(ri, "real_"), **_info_dict(fi, "fake_")}
+    if prescaled:            # the real window's true history is its Part-1 source's
+        base.update({"real_fmt": meta.get("window_fmt"), "real_qf": meta.get("window_qf"),
+                     "real_subsampling": meta.get("window_sub"), "real_lossless": meta.get("window_qf") is None})
     outs: list[Output] = []
     for i, bb in enumerate(boxes):
         cm = _crop_meta(bb)

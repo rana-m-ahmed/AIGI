@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aigi-ingest"
-version = "2.0.0"
-description = "Acquisition + preprocessing pipeline for a generalizable AI-generated image detector (Kaggle)"
+version = "2.1.0"
+description = "Data pipeline (aigi_ingest) and fine-tuning/evaluation (aigi_train) for a generalizable AI-generated image detector (Kaggle 2xT4)"
 requires-python = ">=3.10"
 # Kaggle images already ship numpy/pandas/pyarrow/pillow/scipy/scikit-learn/requests/fsspec/
 # huggingface_hub/opencv/torch/timm: the notebooks install this package with --no-deps and add
@@ -14,8 +14,9 @@ dependencies = []
 
 [project.optional-dependencies]
 extras = ["stream-unzip>=0.0.99", "stream-inflate", "pycryptodome", "invisible-watermark", "PyWavelets"]
+train = ["timm>=1.0.20", "diffusers>=0.30"]
 full = ["numpy", "pandas", "pyarrow", "pillow", "scipy", "scikit-learn", "requests", "fsspec",
         "huggingface_hub", "stream-unzip", "invisible-watermark"]
 
 [tool.setuptools]
-packages = ["aigi_ingest"]
+packages = ["aigi_ingest", "aigi_train"]

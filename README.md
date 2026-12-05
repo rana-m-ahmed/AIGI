@@ -5,6 +5,11 @@ Kaggle CPU notebooks. Seven notebooks turn ~300K candidate images from 10+ sourc
 ~220K verified training crops (lossless WebP, 256 px) plus untouched evaluation sets, with
 every image passing 15 per-image gates and the dataset passing 12 dataset-level gates.
 
+**Parts 2–3** (`aigi_train`, GPU notebooks NB-7…NB-9 on Kaggle T4 ×2): aligned-pair generation
+from the Part-1 windows, DDP LoRA fine-tuning of DINOv3-L with fp16 overflow/OOM/hang recovery,
+and evaluation with real-only, condition-conditional (Mondrian conformal) thresholds. See
+[docs/training.md](docs/training.md).
+
 **Documentation:** start at [docs/index.md](docs/index.md); AI agents: [AGENTS.md](AGENTS.md).
 
 ## Repository layout
@@ -27,6 +32,8 @@ aigi_ingest/       the package (all logic lives here; notebooks only call jobs.*
   merge.py         cross-source dedup (eval wins), fair trimming, gates D1-D12, report
   jobs.py          nb0 ... nb6 entry points
   env.py           Kaggle secrets, preflight, scratch selection, publishing (Kaggle API)
+aigi_train/        Parts 2-3: data sampling, model (LoRA + token-attention head), DDP trainer,
+                   generation, conformal calibration, evaluation, experiments (docs/training.md)
 notebooks/         generated .ipynb files (python notebooks/build_notebooks.py)
 tests/             unit, statistical and end-to-end tests (fixture world + local HTTP server)
 ```

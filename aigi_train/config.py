@@ -1,0 +1,153 @@
+"""Every threshold and hyper-parameter of Parts 2-3 lives here (AGENTS rule 6 for this package).
+
+A run is fully described by one `TrainConfig` serialised to JSON next to its checkpoints; the
+notebooks only override fields. Unknown keys in an override are an error (typos must not pass)."""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+from dataclasses import asdict, dataclass, field
+
+
+@dataclass
+class ModelCfg:
+    backbone: str = "vit_large_patch16_dinov3.lvd1689m"   # timm name; "pretrained=False" in tests
+    pretrained: bool = True
+    img_size: int = 256                  # = aigi_ingest CropCfg.size: crops are never resized
+    lora_rank: int = 16
+    lora_alpha: float = 32.0
+    lora_dropout: float = 0.0
+    lora_targets: tuple = ("qkv", "proj")  # sub-module names inside each block's attn / mlp
+    lora_mlp: bool = False               # also adapt mlp.fc1 / fc2
+    lora_last_n: int = 0                 # 0 = every block, else only the last n
+    head_layers: tuple = (-1,)           # intermediate blocks fed to the head (negative = from end)
+    head_dim: int = 256
+    head_heads: int = 4
+    head_dropout: float = 0.1
+    grad_checkpointing: bool = True
+    fp32_level: int = -1                 # -1 = decided by the fp16 audit (NB-8), else 0..3
+
+
+@dataclass
+class DataCfg:
+    seed: int = 1234
+    blocks: tuple = ("A", "B", "C")
+    block_weights: dict = field(default_factory=lambda: {"A": 0.35, "B": 0.45, "C": 0.20})
+    family_temperature: float = 0.5      # within a block: p(family) ~ n_family ** T (1 = proportional)
+    workers: int = 2                     # DataLoader workers per rank (Kaggle T4x2 has 4 vCPUs)
+    prefetch: int = 4
+    # label-independent augmentation, drawn once per GROUP (pair members get identical ops)
+    p_flip: float = 0.5
+    p_jpeg: float = 0.3
+    jpeg_q: tuple = (65, 100)
+    p_webp: float = 0.05
+    webp_q: tuple = (70, 100)
+    p_resize: float = 0.2                # down-then-up resample (social media chain)
+    resize_f: tuple = (0.5, 0.95)
+    p_blur: float = 0.1
+    blur_sigma: tuple = (0.2, 1.2)
+    p_noise: float = 0.05
+    noise_sigma: tuple = (1.0, 4.0)      # in 0..255 units
+
+
+@dataclass
+class OptimCfg:
+    total_images: int = 1_600_000        # images seen (both ranks together)
+    global_batch: int = 128
+    micro_batch: int = 32                # per rank; lowered by the batch probe / OOM ceiling
+    lr: float = 5e-4                     # LoRA + head
+    lr_head_mult: float = 2.0
+    weight_decay: float = 0.05
+    warmup_frac: float = 0.03
+    min_lr_frac: float = 0.02
+    betas: tuple = (0.9, 0.999)
+    grad_clip: float = 1.0
+    label_smoothing: float = 0.0
+    ema_decay: float = 0.999
+    pair_rank_weight: float = 0.1        # margin loss: logit(fake) > logit(real) + margin, same pair
+    pair_rank_margin: float = 1.0
+    scaler_init: float = 2.0 ** 14
+    scaler_growth_interval: int = 500
+
+
+@dataclass
+class RunCfg:
+    max_hours: float = 11.0              # watchdog: stop cleanly before Kaggle's 12 h limit
+    ckpt_every_min: float = 30.0
+    flags_every: int = 50                # steps between global all_reduce(MAX) of health flags
+    log_every: int = 25
+    hang_timeout_min: float = 15.0       # no progress for this long -> exit -> torchrun restart
+    nccl_timeout_min: float = 10.0
+    nonfinite_burst_frac: float = 0.2    # skipped steps / flags_every above which the fp32 level escalates
+    eval_every_images: int = 200_000     # quick T2 subset check (rank 0)
+    eval_subset: int = 2000
+
+
+@dataclass
+class GenCfg:
+    vaes: tuple = ("stabilityai/sd-vae-ft-mse", "madebyollin/sdxl-vae-fp16-fix")
+    vae_weights: tuple = (0.5, 0.5)
+    batch: int = 4                       # windows per GPU call (512 px, fp32; VAE slicing inside)
+    local_area: tuple = (0.05, 0.35)     # C windows: edited-box area as a fraction of the window
+    feather: int = 6                     # px of soft edge around the pasted region
+    max_windows: int = 0                 # 0 = all gen-input windows
+
+
+@dataclass
+class EvalCfg:
+    crops: int = 5                       # native-resolution 256 px crops per image (TTA)
+    agg: str = "mean"                    # mean | max over crop logits
+    eps: tuple = (0.05, 0.01)            # target false-positive rates
+    mondrian_min_n: int = 60             # per-condition calibration size; smaller groups pool
+    bootstrap: int = 1000
+    qf_bands: tuple = (0, 70, 85, 95, 101)        # JPEG QF band edges ([lo, hi)); lossless = own band
+    res_bands: tuple = (0, 512, 1024, 2048, 10 ** 6)  # short-side edges
+
+
+@dataclass
+class TrainConfig:
+    name: str = "dinov3l-lora"
+    model: ModelCfg = field(default_factory=ModelCfg)
+    data: DataCfg = field(default_factory=DataCfg)
+    optim: OptimCfg = field(default_factory=OptimCfg)
+    run: RunCfg = field(default_factory=RunCfg)
+    gen: GenCfg = field(default_factory=GenCfg)
+    eval: EvalCfg = field(default_factory=EvalCfg)
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=1, sort_keys=True)
+
+    def save(self, path: str) -> None:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(self.to_json())
+        os.replace(tmp, path)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "TrainConfig":
+        return apply_overrides(cls(), d)
+
+    @classmethod
+    def load(cls, path: str) -> "TrainConfig":
+        with open(path) as f:
+            return cls.from_dict(json.load(f))
+
+
+def _coerce(default, value):
+    if isinstance(default, tuple) and isinstance(value, list):
+        return tuple(value)
+    return value
+
+
+def apply_overrides(cfg, over: dict):
+    """Nested override; unknown keys raise KeyError."""
+    for k, v in over.items():
+        if not hasattr(cfg, k):
+            raise KeyError(f"unknown config key {type(cfg).__name__}.{k}")
+        cur = getattr(cfg, k)
+        if dataclasses.is_dataclass(cur) and isinstance(v, dict):
+            apply_overrides(cur, v)
+        else:
+            setattr(cfg, k, _coerce(cur, v))
+    return cfg
