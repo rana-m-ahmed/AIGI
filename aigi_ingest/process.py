@@ -13,7 +13,7 @@ from __future__ import annotations
 import io
 import time
 import traceback
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -23,7 +23,7 @@ from .config import Config
 from .gates import (DecodeInfo, GateFail, InvisibleWatermark, VisibleWatermarkModel,
                     decode_normalize, estimate_jpeg_qf, pixel_gates, webp_is_lossless)
 from .hashing import bytes_sha256, phash, pixel_sha256
-from .transforms import (Box, apply_scale, crop, draw_scale_target, encode_webp_lossless,
+from .transforms import (Box, apply_scale, crop, draw_scale_target, effective_sub, encode_webp_lossless,
                          jpeg_match, jpeg_reencode, place_crops, rng_for, sample_format, window_around)
 
 
@@ -152,7 +152,7 @@ def _single(item: dict) -> Result:
             # sampled quality, as web reals are; never upward
             q, sb = sample_format(c.real_format_dist[block], rj)
             if q is not None and q < info.qf - 2:
-                arr, aq, asub = jpeg_reencode(arr, q, sb), q, sb
+                arr, aq, asub = jpeg_reencode(arr, q, sb), q, effective_sub(sb)
     target = draw_scale_target(c.scale, rng_for(key, "scale"))
     arr, f = apply_scale(arr, target)
     boxes = place_crops(arr, rng_for(key, "crop"), c.crop)
@@ -209,7 +209,7 @@ def _pair(item: dict) -> Result:
             aq, asub = int(meta["pre_applied_qf"]), meta.get("pre_applied_sub")
     elif fi.lossless and not meta.get("already_aligned", False) and qf_pair is not None and u < p:
         fa = jpeg_reencode(fa, int(qf_pair), sub_pair)
-        aq, asub = int(qf_pair), sub_pair
+        aq, asub = int(qf_pair), effective_sub(sub_pair)
 
     target = draw_scale_target(c.scale, rng_for(key, "scale"))   # always drawn: keeps streams aligned
     if prescaled:            # scaled once in Part 1; the recorded factor is the window's
@@ -254,7 +254,10 @@ def _window(item: dict) -> Result:
     ph, sha = phash(arr), pixel_sha256(arr)
     target = draw_scale_target(c.scale, rng_for(key, "scale"))
     arr, f = apply_scale(arr, target)
-    boxes = [b for b in place_crops(arr, rng_for(key, "crop"), c.crop, n=1, with_control=False)]
+    # 16-aligned (a multiple of 8, so the grid invariant holds): window_around aligns to 16, and an
+    # 8-aligned crop could end up partly outside its window
+    wc = replace(c.crop, align=max(c.crop.align, c.crop.window_multiple))
+    boxes = [b for b in place_crops(arr, rng_for(key, "crop"), wc, n=1, with_control=False)]
     if not boxes:
         raise GateFail("no_valid_crop")
     b = boxes[0]
@@ -282,7 +285,7 @@ def _original(item: dict) -> Result:
     """Evaluation / R-cal: bytes untouched. Only decodability + hashes + format are recorded."""
     c = cfg()
     raw, key, meta = item["raw"], item["key"], item.get("meta", {})
-    arr, info = decode_normalize(raw, c.gate, strict_alpha=False)
+    arr, info = decode_normalize(raw, c.gate, strict_alpha=False, realign_grid=False)   # bytes untouched
     derived = {}
     if meta.get("social_reencode"):          # R-cal social-media style: <=720 px short side, JPEG 70-85
         r = rng_for(key, "social")

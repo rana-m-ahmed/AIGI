@@ -22,11 +22,16 @@ def rng_for(*parts: object) -> np.random.Generator:
 
 # ------------------------------------------------------------------ JPEG history
 
+DEFAULT_SUBSAMPLING = 2   # 4:2:0, also what an unknown (None) source subsampling is encoded as
+
+
+def effective_sub(subsampling: int | None) -> int:
+    return DEFAULT_SUBSAMPLING if subsampling is None else int(subsampling)
+
+
 def jpeg_reencode(arr: np.ndarray, qf: int, subsampling: int | None) -> np.ndarray:
     buf = io.BytesIO()
-    kw = {"quality": int(qf), "optimize": False}
-    if subsampling is not None:
-        kw["subsampling"] = int(subsampling)
+    kw = {"quality": int(qf), "optimize": False, "subsampling": effective_sub(subsampling)}
     Image.fromarray(arr).save(buf, format="JPEG", **kw)
     buf.seek(0)
     with Image.open(buf) as im:
@@ -47,7 +52,7 @@ def jpeg_match(arr: np.ndarray, dist: list, rng: np.random.Generator) -> tuple[n
     qf, sub = sample_format(dist, rng)
     if qf is None:
         return arr, None, None
-    return jpeg_reencode(arr, qf, sub), qf, sub
+    return jpeg_reencode(arr, qf, sub), qf, effective_sub(sub)   # record what was actually written
 
 
 # ------------------------------------------------------------------ scale

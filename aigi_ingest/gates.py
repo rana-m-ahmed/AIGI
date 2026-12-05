@@ -72,7 +72,8 @@ class DecodeInfo:
     bytes_len: int
 
 
-def decode_normalize(raw: bytes, cfg: GateCfg, *, strict_alpha: bool = True) -> tuple[np.ndarray, DecodeInfo]:
+def decode_normalize(raw: bytes, cfg: GateCfg, *, strict_alpha: bool = True,
+                     realign_grid: bool = True) -> tuple[np.ndarray, DecodeInfo]:
     """Gates 2-5: full decode, EXIF orientation, colour-mode normalisation, alpha.
     ICC profiles are ignored (pixels treated as sRGB) for both classes. Animated images are
     dropped. strict_alpha=False (evaluation originals) keeps transparent images: their bytes
@@ -94,15 +95,18 @@ def decode_normalize(raw: bytes, cfg: GateCfg, *, strict_alpha: bool = True) -> 
                 except Exception:
                     sub = None
             had_icc = bool(im.info.get("icc_profile"))
-            if getattr(im, "n_frames", 1) > 1:
+            # MPO = camera JPEG + embedded preview(s): frame 0 IS the photo, not an animation
+            if getattr(im, "n_frames", 1) > 1 and fmt != "MPO":
                 raise GateFail("animated")
             im.load()                                    # full decode; truncation raises here
             exif_rot = False
+            orient = None
             try:
-                o = im.getexif().get(0x0112)
-                exif_rot = o not in (None, 1)
+                orient = im.getexif().get(0x0112)
+                exif_rot = orient not in (None, 1)
             except Exception:
                 pass
+            src_w, src_h = im.size
             if exif_rot:
                 im = ImageOps.exif_transpose(im)
     except GateFail:
@@ -118,10 +122,27 @@ def decode_normalize(raw: bytes, cfg: GateCfg, *, strict_alpha: bool = True) -> 
             lossless = False
 
     arr = _to_rgb_array(im, cfg, strict_alpha)
-    h, w = arr.shape[:2]
+    h, w = arr.shape[:2]                       # size as displayed (recorded), before any realignment
+    if exif_rot and fmt in ("JPEG", "MPO") and realign_grid:
+        # a flip/rotation moves the JPEG grid origin to the far edge: realign it to phase 0 by
+        # dropping the leading partial MCU (training kinds only; evaluation bytes are never touched)
+        ox, oy = exif_grid_offset(orient, src_w, src_h, cfg.grid_align)
+        if ox or oy:
+            arr = np.ascontiguousarray(arr[oy:, ox:])
     return arr, DecodeInfo(fmt=fmt or "UNKNOWN", lossless=lossless, qf=qf, subsampling=sub,
                            orig_w=w, orig_h=h, had_icc=had_icc, exif_rotated=exif_rot,
                            bytes_len=len(raw))
+
+
+def exif_grid_offset(orient, w: int, h: int, m: int) -> tuple[int, int]:
+    """Leading (x, y) pixels to drop after ImageOps.exif_transpose so the source JPEG grid
+    (origin at the stored top-left) is back at phase 0. w, h = stored (pre-transpose) size.
+    An axis whose new origin is the stored far edge of dimension D has blocks starting at D mod 8
+    (and MCUs at D mod 16): dropping D % m leading pixels puts them back at phase 0."""
+    o = {2: ("w", None), 3: ("w", "h"), 4: (None, "h"), 5: (None, None),
+         6: ("h", None), 7: ("h", "w"), 8: (None, "w")}.get(int(orient) if orient else 1, (None, None))
+    dim = {"w": w, "h": h, None: 0}
+    return dim[o[0]] % m, dim[o[1]] % m
 
 
 def _to_rgb_array(im: Image.Image, cfg: GateCfg, strict_alpha: bool = True) -> np.ndarray:
@@ -151,8 +172,10 @@ def _thumb(arr: np.ndarray, target: int = 256) -> np.ndarray:
     return arr[::s, ::s]
 
 
-def trim_borders(arr: np.ndarray, frac: float, tol: int) -> tuple[np.ndarray, tuple[int, int, int, int]]:
-    """Remove constant-colour edge rows/cols when thicker than `frac` of that dimension."""
+def trim_borders(arr: np.ndarray, frac: float, tol: int, align: int = 1) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """Remove constant-colour edge rows/cols when thicker than `frac` of that dimension. Non-zero
+    top/left trims are rounded UP to `align` px, so the JPEG grid of the source keeps its phase
+    relative to the 8-aligned crop positions (label-blind; at most align-1 px of content lost)."""
     h, w = arr.shape[:2]
     rng_rows = (arr.max(axis=1).astype(np.int16) - arr.min(axis=1)).max(axis=1) <= tol
     rng_cols = (arr.max(axis=0).astype(np.int16) - arr.min(axis=0)).max(axis=1) <= tol
@@ -167,6 +190,8 @@ def trim_borders(arr: np.ndarray, frac: float, tol: int) -> tuple[np.ndarray, tu
     bottom = bottom if bottom > frac * h else 0
     left = left if left > frac * w else 0
     right = right if right > frac * w else 0
+    if align > 1:
+        top, left = -(-top // align) * align, -(-left // align) * align
     if top + bottom >= h or left + right >= w:
         return arr[:0, :0], (top, bottom, left, right)
     return arr[top:h - bottom, left:w - right], (top, bottom, left, right)
@@ -208,7 +233,7 @@ def pixel_gates(arr: np.ndarray, info: DecodeInfo, cfg: GateCfg) -> tuple[np.nda
     if max(h, w) / min(h, w) > cfg.max_aspect:
         raise GateFail("aspect")
     _blank_checks(arr, cfg)                       # before trimming: a flat image is "blank"
-    arr, trims = trim_borders(arr, cfg.border_frac, cfg.border_tol)
+    arr, trims = trim_borders(arr, cfg.border_frac, cfg.border_tol, cfg.grid_align)
     rec["border_trim"] = list(trims)
     if arr.size == 0 or min(arr.shape[:2]) < cfg.min_side:
         raise GateFail("too_small_after_trim")
@@ -218,6 +243,8 @@ def pixel_gates(arr: np.ndarray, info: DecodeInfo, cfg: GateCfg) -> tuple[np.nda
         _blank_checks(arr, cfg)
     if info.qf is not None and info.qf < cfg.min_qf:
         raise GateFail("low_qf")
+    if cfg.drop_lossy_nonjpeg and not info.lossless and info.qf is None:
+        raise GateFail(f"lossy_nonjpeg:{info.fmt.lower()}")
     return np.ascontiguousarray(arr), rec
 
 
