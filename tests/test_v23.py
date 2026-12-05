@@ -496,3 +496,13 @@ def test_auto_review_conservative_never_trains_a_flagged_generator(tmp_path):
     t = load_reviewed_table(str(tmp_path / "rev.csv"))                 # passes validation
     roles = dict(zip(t["gen"], t["role"]))
     assert roles == {"sdxl": "train", "Recraft V3": "t3", "odd-thing": "excluded", "None": "train"}
+
+
+def test_bfree_disabled_is_not_planned_probed_or_a_d1_target():
+    from aigi_ingest.jobs import _quotas, bfree_enabled
+    from aigi_ingest.spec import spec
+    S = spec()
+    assert not bfree_enabled(S) and "C-pair-bfree" not in _quotas(S)
+    S2 = spec({"bfree": {"enabled": True}})
+    assert bfree_enabled(S2) and _quotas(S2)["C-pair-bfree"] == 12500
+    assert not bfree_enabled(spec({"bfree": {"enabled": True, "quota": {"C-pair": 0}}}))

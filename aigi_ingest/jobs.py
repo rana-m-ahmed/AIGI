@@ -268,6 +268,11 @@ def _greedy(df: pd.DataFrame, need: int, cap_gen: int, cap_base: int | None, see
     return planning.plan_greedy(df, need, cap_gen=cap_gen, cap_base=cap_base, seed=seed)
 
 
+def bfree_enabled(S: dict) -> bool:
+    """B-Free is planned, surveyed and probed only when enabled with a non-zero C-pair quota."""
+    return bool(S["bfree"].get("enabled", True)) and S["bfree"]["quota"]["C-pair"] > 0
+
+
 def _need(target: int, pass_rate: float, overproduce: float) -> int:
     return int(np.ceil(target * overproduce / max(0.2, pass_rate)))
 
@@ -287,7 +292,8 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
 
     log("== preflight")
     envmod.preflight(env, urls=[env.hf_url(of["repo"], "README.md"), env.hf_url(cf["repo"], "README.md"),
-                                env.hf_url(S["dda"]["repo"], "README.md"), env.endpoints.bfree_index], log=log)
+                                env.hf_url(S["dda"]["repo"], "README.md")]
+                         + ([env.endpoints.bfree_index] if bfree_enabled(S) else []), log=log)
 
     # ---------------------------------------------------------------- indices (cached in plan_dir)
     def cached(name: str, build):
@@ -485,7 +491,11 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     run_sample([open(p, "rb").read() for p in wa_files[:bn["wikiart"]]], "wikiart", "real", "B")
 
     # B-Free (block C reals for the survey) + listing
-    bf = _bfree_listing(env, sess, S["bfree"], log)
+    if bfree_enabled(S):
+        bf = _bfree_listing(env, sess, S["bfree"], log)
+    else:
+        bf = {"pairs": [], "mask_url": None, "disabled": True}
+        log("  B-Free: DISABLED in SPEC (no C-pair quota; block C reals = Open Images C-windows)")
     bf_real_raw = []
     if bf["pairs"]:
         import zipfile
@@ -496,8 +506,8 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
 
     w = {"openfake-real": 15, "openimages": 20, "cf-real": 5, "wikiart": 5}
     dist_b = planning.format_distribution([s for s in surveys if s["block"] == "B"], w, min_qf=cfg.gate.min_qf)
-    dist_c = planning.format_distribution([s for s in surveys if s["source"] in ("bfree-real", "openimages")],
-                                          {"bfree-real": 12.5, "openimages": 2.5}, min_qf=cfg.gate.min_qf)
+    wc = {"bfree-real": 12.5, "openimages": 2.5} if bfree_enabled(S) else {"openimages": 2.5}
+    dist_c = planning.format_distribution([s for s in surveys if s["source"] in wc], wc, min_qf=cfg.gate.min_qf)
     if not dist_b or not dist_c:
         raise RuntimeError("real-format survey produced no data")
     cfg.real_format_dist = {"B": dist_b, "C": dist_c}
@@ -1525,7 +1535,8 @@ def _quotas(S: dict) -> dict[str, int]:
          "A-win-laion": of["A-win"], "B-fake-cf": cf["B-fake"], "B-real-cf": cf["B-real"],
          "B-real-openimages": oi["B-real"], "A-win-openimages": oi["A-win"], "C-win-openimages": oi["C-win"],
          "B-real-wikiart": S["wikiart"]["quota"]["B-real"], "B-fake-genimage": S["genimage"]["quota"]["B-fake"],
-         "A-pair-dda": S["dda"]["quota"]["A-pair"], "C-pair-bfree": S["bfree"]["quota"]["C-pair"]}
+         "A-pair-dda": S["dda"]["quota"]["A-pair"],
+         "C-pair-bfree": S["bfree"]["quota"]["C-pair"] if bfree_enabled(S) else 0}
     return {k: v for k, v in q.items() if v}        # a source switched off in NB-0 (quota 0) is not a D1 target
 
 

@@ -342,7 +342,7 @@ def build(root: str, port: int) -> dict:
         "wikiart": {"quota": {"B-real": 20, "R-real": 8}},
         "genimage": {"quota": {"B-fake": 25}},
         "dda": {"parts": parts, "quota": {"A-pair": 20}, "total_pairs_hint": 60},
-        "bfree": {"quota": {"C-pair": 20}},
+        "bfree": {"enabled": True, "quota": {"C-pair": 20}},   # keep the B-Free path covered
         "eval": {"max_per_set": 15, "local_sets": {"chameleon": {"real_regex": r"(?:^|/)(0_real)(?:/|$)",
                                                                  "fake_regex": r"(?:^|/)(1_fake)(?:/|$)"}}},
     }

@@ -104,3 +104,4 @@
 | v2.3 | Windows torchrun: PyTorch built without libuv → c10d store failed (local tests only) | `USE_LIBUV=0` on Windows |
 | v2.3 | Chain attempt counter scanned every attached input recursively (slow over the image datasets; any stray `chain_state.json` would count) | read only attached `*-partial` / `*-attempt` datasets; log the file used |
 | v2.3 | B-Free server down (grip.unina.it times out, 2026-12-05) → NB-0 preflight failed 3 runs in 4 min and the chain stopped as designed | chain NB-0 waits for it (`chain_source_wait_h`, probe every `chain_poll_s`), then re-pushes itself (≤ 3 sessions) |
+| D-40 | B-Free disabled (`SPEC.bfree.enabled=False`, quota kept for re-enabling) after grip.unina.it stayed unreachable 12+ h; NB-0 neither probes, surveys nor plans it, D1 drops its target; block C = NB-7 local edits on Open Images C-windows | user decision 2026-12-06: run the rest of Part 1 now, revisit B-Free later (re-enabling = re-plan, all of Part 1 re-run) |

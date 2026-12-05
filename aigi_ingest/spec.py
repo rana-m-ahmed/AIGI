@@ -68,7 +68,9 @@ SPEC: dict = {
             "real_regex": r"(?:^|/)(real|0_real|coco)(?:/|$)",
             "fake_regex": r"(?:^|/)(fake|1_fake|recon|rec|sd2\.0)(?:/|$)",   # release: real/ + sd2.0/ (verified)
             "quota": {"A-pair": 25000}},
-    "bfree": {"real_zip_regex": r"real", "origbg_regex": r"orig_?bg",
+    # DISABLED 2026-12-06: grip.unina.it unreachable for 12+ h (timeouts from Kaggle and locally).
+    # Block C then = NB-7 local edits on Open Images C-windows only. Re-enable: enabled=True (quota kept).
+    "bfree": {"enabled": False, "real_zip_regex": r"real", "origbg_regex": r"orig_?bg",
               "mask_zip_regex": r"mask", "skip_zip_regex": r"^$",
               "quota": {"C-pair": 12500}, "origbg_share": 0.5},
     "eval": {

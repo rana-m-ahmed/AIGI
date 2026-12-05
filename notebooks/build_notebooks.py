@@ -361,7 +361,9 @@ _rc = Config().run
 try:
     # every NB-0 source must answer before planning (B-Free's server goes down for hours at a time);
     # still down after chain_source_wait_h: this session ends incomplete and the chain re-pushes NB-0
-    if not chain.wait_reachable([aenv.Endpoints().bfree_index], hours=_rc.chain_source_wait_h,
+    from aigi_ingest.spec import spec as _spec
+    _wait = [aenv.Endpoints().bfree_index] if jobs.bfree_enabled(_spec()) else []   # disabled: no wait
+    if not chain.wait_reachable(_wait, hours=_rc.chain_source_wait_h,
                                 poll_s=_rc.chain_poll_s, log=LOG):
         raise RuntimeError("B-Free server unreachable: planning postponed to the next session")
     res = jobs.nb0_plan(plan_dir, reviewed_table=None, publish=False, log=LOG)          # phase A
