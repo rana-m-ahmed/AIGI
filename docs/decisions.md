@@ -28,6 +28,17 @@
 | D-23 | 1 % of training groups held out; EMA weights validated every 200K images on all ranks | monitoring/overfitting signal without touching T2 or T3 |
 | D-24 | CF family from `architecture` when no name rule matches (unflagged); no base cap for it | 4,800 free-form HF ids would otherwise be excluded or swamp manual review |
 | D-25 | Civitai supplement indexed with its own schema; quota → 0 (and dropped from D1) if it cannot be read | supplement schema differs from core; one optional source must not stop NB-0 |
+| D-26 | NB-7: the JPEG-history chain is applied to BOTH pair members (`gen.finish_pair`) | the chain's up/down resample low-passes; on the fake alone it is a label-correlated blur |
+| D-27 | Grid phase kept in the ORIGINAL JPEG grid: border trims rounded up to 16 px (`grid_align`), EXIF-transposed JPEGs re-cropped (`exif_grid_offset`), windows placed on a 16 grid | a 37-px trim or an orientation-6 rotation moved reals off the 8/16 grid while lossless fakes are re-encoded on it |
+| D-28 | Lossy non-JPEG inputs (lossy WebP and any other lossy format with no JPEG QF) dropped at the gate (`drop_lossy_nonjpeg`) | their compression history cannot be matched across classes |
+| D-29 | T3 generators matched on normalised names (`planning.t3_match`), Civitai base/alt names included; exact → T3, partial overlap → T3 + needs review | "Recraft V3" / "recraft-v3" and "FLUX.2-klein-9B" / "Flux.2 Klein" leaked into training |
+| D-30 | Reals are split before fakes are planned; T2-real and R-cal captions join the excluded prompt keys | a training fake generated from an evaluation real's caption is a content shortcut into T2/R-cal |
+| D-31 | NB-9 scores R-cal + T2 for all models and their R-cal-z-scored ensemble, selects ONE on T2 (`select_eps` 0.05), then scores T3 for that one only; the look is written before scoring | T3 was shown for every model (selection on T3 by eye) and a crash did not spend the look |
+| D-32 | Training augmentation: grid-phase shift (p 0.25, ≤15 px, reflect pad) and 4:4:4 JPEG (p 0.3), seed-only | test images arrive cropped/re-encoded at any phase; Part 1 aligns train phase exactly |
+| D-33 | One wall clock per Kaggle session (`AIGI_SESSION_T0` / `deadline_epoch`), 0.4 h reserve | relaunches and re-runs each restarted their own 11 h budget and could overrun the 12 h kill |
+| D-34 | Ingest breakers: error rate > 20 % or fetch-failure rate > 50 % after 200 items, batch timeout 30 min | a dead source or a hung worker burned a whole session silently |
+| D-35 | GradScaler floor 2⁴ and reset to `scaler_init` on fp32 escalation | after repeated overflow the scale decayed toward 0 and all updates vanished |
+| D-36 | `step_geometry` picks a micro-batch that divides the global batch exactly (min 2) | a non-divisor silently changed the effective batch after an OOM halving |
 
 ## Defects found and fixed (do not reintroduce)
 | Version | Defect | Fix |
@@ -58,3 +69,31 @@
 | v2.2 | Resume could change micro-batch/accumulation (lost OOM ceiling) | resume never exceeds the checkpoint's micro-batch |
 | v2.2 | Sampler drew units with O(n) `rng.choice(p=…)` per sample | O(log n) CDF search |
 | v2.2 | `eval_every_images`/`eval_subset` configured but never used | held-out validation implemented (D-23) |
+| v2.3 | NB-7 JPEG history applied to the fake only → fake-only resample blur | both members (D-26) |
+| v2.3 | Border trim / EXIF transpose shifted reals' JPEG grid phase | D-27 |
+| v2.3 | T3 generators reached training via Civitai / CF under other spellings | D-29 |
+| v2.3 | Evaluation-real captions usable as training-fake prompts | D-30 |
+| v2.3 | D7 passed when an eval dataset was missing | `missing_eval` fails D7 |
+| v2.3 | NB-9 showed T3 for every model; selection not on T2; look counter written last | D-31 |
+| v2.3 | Writer flushed rows of a half-finished batch → duplicates/holes after resume | per-batch pending buffers flushed in `end_batch` only |
+| v2.3 | `os.fsync` on an `"rb"` handle (EBADF on Windows) | fsync via an `"ab"` handle (writer, train, ckpt) |
+| v2.3 | CF reals read from `real_source` ("N/A" in the release) | reals named by `model_name`; arch cross-check skipped when the column is empty |
+| v2.3 | DDA fakes live in `sd2.0/` (not `fake/`); `.vscode/` junk read as images | regex + image extensions only |
+| v2.3 | Open Images ID list: wrong file (no Rotation), naive comma split, last line dropped | boxable CSV, `csv.reader`, trailing-line flush; benchmark skips 404s |
+| v2.3 | AIGI-Now generator taken from the label folder; EvalGEN `.ipynb_checkpoints` scored | first non-label folder; hidden/junk folders skipped |
+| v2.3 | B-Free `bbox/` entries could shadow `mask/` | mask wins |
+| v2.3 | `httpio.stream` accepted any status (an HTML error page became data) | only 200/206 (416 at EOF = done) |
+| v2.3 | `global_dedup` crashed on NaN pHash; D3/D4 passed silently with one class in a block; D11 ignored duplicate samples | `_ph()`; one-class block fails (`history_gates`); `n_duplicate_samples` |
+| v2.3 | `format_distribution` kept QF bins below the gate's `min_qf` → fakes matched to QFs reals never keep | `min_qf` filter |
+| v2.3 | Default 4:2:0 subsampling not recorded (`applied_sub` None) | `effective_sub` recorded |
+| v2.3 | MPO (camera JPEG) treated as animated and dropped | MPO = still JPEG |
+| v2.3 | Reviewed table: generator "None"/"nan" read as NaN | `dtype=str, keep_default_na=False` |
+| v2.3 | NB-5 re-ran completed eval groups after a restart | `_eval_group_done` skip |
+| v2.3 | NB-7 `max_windows` subset = alphabetical prefix (one source) | hash order |
+| v2.3 | Rank ≠ 0 rewrote the shard offset cache (rule 2) | `write_cache=False` off rank 0; write only when changed |
+| v2.3 | `is_oom` missed cuBLAS/cuDNN allocation RuntimeErrors → endless relaunch at the same micro-batch | message match |
+| v2.3 | `coverage_check` split size could be 0 | `max(1, min_n // 2)` |
+| v2.3 | `tario` needed `os.pread` (absent on Windows) | seek+read fallback |
+| v2.3 | Notebook cell ids random → every rebuild changed all notebooks; COMMIT placeholder | stable ids; `AIGI_COMMIT` pin + warning |
+| v2.3 | Fixture world had 220 Open Images train IDs; at the measured ~0.6 pass rate NB-0 needs ~265 → e2e/notebook tests failed (also at v2.2) | 340 train IDs |
+| v2.3 | NB-4 scratch minimum (20 GB) hard-coded in jobs.py and not waived in the fixture world (NB-5 was) | `RunCfg.scratch_gb_pairs/eval`, `jobs.scratch_need` |

@@ -3,7 +3,7 @@
 A generalizable AI-generated-image detector built on Kaggle. **Part 1** (`aigi_ingest`, NB-0…NB-6,
 CPU): ~300K candidate images from 10+ sources become ~220K verified 256 px training crops plus
 untouched evaluation sets. **Parts 2–3** (`aigi_train`, NB-7…NB-9, GPU T4 ×2): aligned-pair
-generation, DDP LoRA fine-tuning, real-only condition-calibrated evaluation. Version **2.2.0**.
+generation, DDP LoRA fine-tuning, real-only condition-calibrated evaluation. Version **2.3.0**.
 
 ## Read in this order
 
@@ -26,25 +26,26 @@ AGENTS.md                  agent rules (short)
 README.md                  human overview, v2 changes
 pyproject.toml             package metadata; install with --no-deps on Kaggle
 aigi_ingest/
-  config.py      115  Config dataclasses: GateCfg CropCfg ScaleCfg JpegCfg RunCfg; code_version()
-  spec.py         87  SPEC dict (repos, globs, columns, quotas, regexes); spec(overrides)
-  env.py         206  Env/Endpoints, load_env, secret, preflight, pick_scratch, publish_dataset
-  gates.py       305  GateFail, decode_normalize (2-5), pixel_gates (6-10), flat_block_fraction,
+  config.py      125  Config dataclasses: GateCfg CropCfg ScaleCfg JpegCfg RunCfg; code_version()
+  spec.py        104  SPEC dict (repos, globs, columns, quotas, regexes); spec(overrides)
+  env.py         208  Env/Endpoints, load_env, secret, preflight, pick_scratch, publish_dataset
+  gates.py       332  GateFail, decode_normalize (2-5), pixel_gates (6-10), flat_block_fraction,
                       estimate_jpeg_qf, webp_is_lossless, VisibleWatermarkModel, InvisibleWatermark
-  transforms.py  205  rng_for, jpeg_match/jpeg_reencode/sample_format, draw_scale_target/apply_scale,
+  transforms.py  210  rng_for, jpeg_match/jpeg_reencode/sample_format, draw_scale_target/apply_scale,
                       place_crops/Box/lap_var, window_around, encode_webp_lossless, decode_any
   hashing.py      85  phash, pixel_sha256, bytes_sha256, PHashIndex (multi-index, exact for d<=7)
-  process.py     314  worker: init_worker, run_item -> _single/_pair/_window/_original/_survey; Result/Output
-  writer.py      216  ShardWriter (dedup, caps, atomic shard commit, resume log), Caps
-  pipeline.py    141  run(): producer thread -> ProcessPool -> writer; watchdog; error breaker; Batch
+  process.py     331  worker: init_worker, run_item -> _single/_pair/_window/_original/_survey; Result/Output
+  writer.py      241  ShardWriter (dedup, caps, atomic shard commit, resume log), Caps
+  pipeline.py    153  run(): producer thread -> ProcessPool -> writer; watchdog; error breaker; Batch
   sources.py     255  parquet_batches, http_batches, file_batches, remote_zip_pair_batches,
                       split_zip_pair_batches (+ spool)
-  httpio.py      160  session, get_bytes, stream (resumable), HttpRangeFile/open_remote (signed-URL refresh)
-  planning.py    243  index_files, unique_values, family_table/suggest_family/load_reviewed_table,
+  httpio.py      164  session, get_bytes, stream (resumable), HttpRangeFile/open_remote (signed-URL refresh)
+  planning.py    320  index_files, unique_values, family_table/suggest_family/load_reviewed_table,
                       plan_greedy, plan_cost, split_by_hash, format_distribution, prompt_key
-  merge.py       377  load_manifests, global_dedup, trim_to_quota, run_probes, features,
-                      verify_integrity, pairs_intact, contact_sheet, write_report, Gate
-  jobs.py       1377  notebook entry points nb0_plan … nb6_merge + helpers (see below)
+  merge.py       400  load_manifests, global_dedup, trim_to_quota, run_probes, features,
+                      history_gates (D3/D4), verify_integrity, pairs_intact, contact_sheet, write_report,
+                      Gate
+  jobs.py       1509  notebook entry points nb0_plan … nb6_merge + helpers (see below)
 aigi_train/                Parts 2-3 (module map in training.md)
   config.py tario.py data.py model.py train.py ckpt.py audit.py gen.py
   conformal.py evaluate.py features.py jobs.py testing.py
@@ -57,6 +58,7 @@ tests/
   test_core.py test_pipeline.py test_sources.py test_shortcuts.py test_v2.py test_notebooks.py
   test_train.py   aigi_train units + CPU/gloo 2-rank end-to-end (OOM/NaN fault injection)
   test_v22.py     regressions for the v2.2 QA pass (dataset layouts, balance, DDP, evaluation)
+  test_v23.py     regressions for the v2.3 hardening pass (shortcuts, leakage, T2/T3 protocol, resume)
 docs/                      this folder
 ```
 
