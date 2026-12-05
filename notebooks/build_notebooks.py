@@ -2,11 +2,15 @@
 NB-0..6: data (CPU). NB-7..9: generation, training, evaluation (GPU T4 x2)."""
 from __future__ import annotations
 
+import hashlib
 import os
 
 import nbformat as nbf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Commit every generated notebook installs. Default "main" (prints a loud warning in the notebook);
+# for a real run: AIGI_COMMIT=<sha> python notebooks/build_notebooks.py, then upload those notebooks.
+COMMIT_PIN = os.environ.get("AIGI_COMMIT", "main")
 
 SETUP = r'''# ---- SETUP (identical in every notebook) -----------------------------------------------
 # Kaggle settings for this notebook: Accelerator = __ACCEL__, Internet = ON, Persistence = files.
@@ -15,7 +19,7 @@ SETUP = r'''# ---- SETUP (identical in every notebook) -------------------------
 #   HF_TOKEN         Hugging Face read token (DINOv3/AIGI-Now terms accepted on the website)
 #   KAGGLE_USERNAME, KAGGLE_KEY   from kaggle.json, used to publish private output datasets
 REPO = "rana-m-ahmed/AIGI"              # private repo (fine-grained read-only token in GITHUB_TOKEN)
-COMMIT = "main"                         # <- pin a commit SHA for reproducible runs
+COMMIT = "__COMMIT__"                   # pinned at build time: AIGI_COMMIT=<sha> python notebooks/build_notebooks.py
 HF_WHEEL_REPO = ""                      # optional fallback: "user/aigi-ingest" model repo holding the wheel
 
 import os, sys, subprocess, glob
@@ -66,8 +70,12 @@ if not FIXTURE:
         os.environ["AIGI_CODE_VERSION"] = _du.get("vcs_info", {}).get("commit_id", COMMIT)[:12]
     except Exception:
         os.environ["AIGI_CODE_VERSION"] = COMMIT
-    if COMMIT in ("main", "master"):
-        print("NOTE: COMMIT is a branch; pin the SHA", os.environ["AIGI_CODE_VERSION"], "in every notebook")
+    import re as _re
+    if not _re.fullmatch(r"[0-9a-f]{7,40}", COMMIT):
+        print("=" * 78)
+        print("WARNING: COMMIT =", repr(COMMIT), "is a branch, not a SHA. Notebooks of one run may")
+        print("install DIFFERENT code. Pin the SHA", os.environ["AIGI_CODE_VERSION"], "in every notebook.")
+        print("=" * 78)
     for _k in ("KAGGLE_USERNAME", "KAGGLE_KEY"):
         if not os.environ.get(_k):
             print(f"NOTE: secret {_k} missing: outputs cannot be published automatically")
@@ -161,7 +169,7 @@ GPU_EXTRAS = ["timm>=1.0.20"]
 
 def setup_cell(name: str, gpu: bool, extras: list | None = None) -> str:
     ex = extras if extras is not None else (GPU_EXTRAS if gpu else CPU_EXTRAS)
-    return (SETUP.replace("__NB_NAME__", name)
+    return (SETUP.replace("__NB_NAME__", name).replace("__COMMIT__", COMMIT_PIN)
             .replace("__ACCEL__", "GPU T4 x2" if gpu else "None (CPU)")
             .replace("__EXTRAS__", repr(ex))
             .replace("__TRAIN_IMPORT__", "\nfrom aigi_train import jobs as tjobs, testing as ttest" if gpu else ""))
@@ -180,6 +188,8 @@ def build_nb(name: str, d: dict) -> nbf.NotebookNode:
     body = d.get("body") or ingest_body(d["fn"], d["slug"])
     for kind, src in body:
         cells.append(nbf.v4.new_markdown_cell(src) if kind == "md" else nbf.v4.new_code_cell(src))
+    for i, c in enumerate(cells):   # stable ids: regenerating an unchanged notebook gives identical bytes
+        c["id"] = hashlib.sha1(f"{name}:{i}".encode()).hexdigest()[:8]
     nb.cells = cells
     return nb
 
@@ -267,6 +277,7 @@ res = tjobs.nb9_evaluate(model_paths=MODELS, manifest_dir=MANIFEST, roots=roots,
 
 NB9_SHOW = '''from IPython.display import Markdown, display
 import pandas as pd
+print("Selected on T2:", res["best"], "|", res["selection"]["rule"], "|", res["selection"]["values"])
 display(Markdown(open(os.path.join(rep_dir, "EVAL.md")).read()))
 print("Metadata-only shortcut audit (balanced accuracy ~0.5 = no format/size shortcut):")
 display(pd.DataFrame(res["nuisance_audit"]))'''
