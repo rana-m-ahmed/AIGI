@@ -94,8 +94,8 @@ def main() -> None:
     if missing:
         sys.exit(f"{a.env_file} lacks {missing} (values are never printed)")
     k = Kaggle(E[a.key_var])
-    mine = k("kernels", "list", "--mine", "--csv", "--page-size", "5")
-    if f"{a.user}/" not in mine:
+    mine = "" if a.dry_run else k("kernels", "list", "--mine", "--csv", "--page-size", "5")
+    if not a.dry_run and f"{a.user}/" not in mine:
         sys.exit(f"the token in {a.key_var} does not list kernels of {a.user}: wrong account?")
 
     work = tempfile.mkdtemp(prefix="aigi-chain-")
