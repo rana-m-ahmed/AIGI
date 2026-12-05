@@ -17,6 +17,29 @@ deadline counts from when `aigi_ingest.jobs` is first imported (the setup cell),
 | 5 | NB-4, NB-5 (parallel) | aigi-plan-v1 (+ NB-4: coco; NB-5: chameleon…) | aigi-src-pairs, aigi-eval-v1-{t2,t3-openfake,t3-bench,t3-local} | 1–3 h |
 | 6 | NB-6 | plan + 4 src + all eval datasets | REPORT.md, contact sheets → set HUMAN_OK → aigi-manifest-v1 | ~2 h |
 
+## Overnight chain (unattended, one account)
+
+`python tools/kaggle_chain.py --user <kaggle user> --key-var KAGGLE_KEY` (needs `HF_TOKEN` and the
+token variable in `.env`, a clean committed tree, and the local CLI: `pip install kaggle==2.2.5`).
+It uploads two private datasets — `aigi-code` (wheel + stage notebooks pinned to HEAD) and
+`aigi-creds` (Kaggle token + HF token; Kaggle unlinks notebook Secrets on API pushes, so secrets
+cannot be attached) — and pushes `aigi-nb0-plan`. From then on Kaggle runs itself:
+
+| Stage kernel | Pushed by | Pushes |
+|---|---|---|
+| `aigi-nb0-plan` (phase A → conservative auto-review → phase B) | launcher | nb1, nb2, nb3 |
+| `aigi-nb1-openfake` | nb0 | nb4 |
+| `aigi-nb2-cf` | nb0 | nb5 |
+| `aigi-nb3-reals`, `aigi-nb4-pairs`, `aigi-nb5-eval` | nb0 / nb1 / nb2 | — |
+| `aigi-nb6-merge` | whichever of nb1..nb5 finds all outputs ready (once) | — |
+
+In the morning: open `https://www.kaggle.com/<user>/code`. Each stage writes `chain_state.json`
+and its log. Check `family_table_REVIEWED.csv` in `aigi-plan-v1` (rows the auto-review **excluded**),
+`REPORT.md` and the contact sheets in `aigi-manifest-v1` (D10). A stage that stops incomplete
+re-pushes itself with its committed output as `<slug>-partial` (≤ 3 runs); after that the chain stops
+and the stage's log says why. Re-running a single stage: push its notebook again from
+`aigi-code` (or re-run the kernel in the UI). Delete `aigi-creds` when Part 1 is done.
+
 ## Recovery
 
 | Symptom | Cause | Action |

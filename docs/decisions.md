@@ -38,6 +38,9 @@
 | D-33 | One wall clock per Kaggle session (`AIGI_SESSION_T0` / `deadline_epoch`), 0.4 h reserve | relaunches and re-runs each restarted their own 11 h budget and could overrun the 12 h kill |
 | D-34 | Ingest breakers: error rate > 20 % or fetch-failure rate > 50 % after 200 items, batch timeout 30 min | a dead source or a hung worker burned a whole session silently |
 | D-35 | GradScaler floor 2⁴ and reset to `scaler_init` on fp32 escalation | after repeated overflow the scale decayed toward 0 and all updates vanished |
+| D-37 | Unattended Part 1 = `aigi_ingest.chain`: one private kernel per stage on ONE account; a finished stage pushes its successors (fan-out ≤ 3), nb6 once all outputs are ready; credentials from a private dataset `aigi-creds`, code from `aigi-code` (wheel pinned to one commit) | Kaggle unlinks notebook Secrets on every API push; private datasets cannot be shared across accounts from the CLI |
+| D-38 | Unattended NB-0 review = `auto_review_conservative`: flagged training generators become `excluded`; unattended NB-6 publishes the manifest only if no blocking gate failed (D10 sheets kept for later review) | cannot leak a held-out generator; costs only diversity; a failed gate never ships |
+| D-39 | NB-6 requires `aigi-eval-v1-t3-local` only when a local evaluation set is attached | without local sets NB-5 makes no t3-local group, so D7 failed for every user without them |
 | D-36 | `step_geometry` picks a micro-batch that divides the global batch exactly (min 2) | a non-divisor silently changed the effective batch after an OOM halving |
 
 ## Defects found and fixed (do not reintroduce)
@@ -97,3 +100,5 @@
 | v2.3 | Notebook cell ids random → every rebuild changed all notebooks; COMMIT placeholder | stable ids; `AIGI_COMMIT` pin + warning |
 | v2.3 | Fixture world had 220 Open Images train IDs; at the measured ~0.6 pass rate NB-0 needs ~265 → e2e/notebook tests failed (also at v2.2) | 340 train IDs |
 | v2.3 | NB-4 scratch minimum (20 GB) hard-coded in jobs.py and not waived in the fixture world (NB-5 was) | `RunCfg.scratch_gb_pairs/eval`, `jobs.scratch_need` |
+| v2.3 | `publish_dataset` required `KAGGLE_KEY` (new-style tokens use `KAGGLE_API_TOKEN`) and called the image's CLI | `env.kaggle_run` (isolated CLI 2.2.5, token-aware), `env.redact` on every logged CLI output |
+| v2.3 | Windows torchrun: PyTorch built without libuv → c10d store failed (local tests only) | `USE_LIBUV=0` on Windows |

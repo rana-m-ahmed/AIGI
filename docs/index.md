@@ -45,7 +45,8 @@ aigi_ingest/
   merge.py       400  load_manifests, global_dedup, trim_to_quota, run_probes, features,
                       history_gates (D3/D4), verify_integrity, pairs_intact, contact_sheet, write_report,
                       Gate
-  jobs.py       1509  notebook entry points nb0_plan … nb6_merge + helpers (see below)
+  jobs.py       1539  notebook entry points nb0_plan … nb6_merge + helpers (see below)
+  chain.py       260  unattended Kaggle chain: STAGES, metadata, push, advance, maybe_push_nb6
 aigi_train/                Parts 2-3 (module map in training.md)
   config.py tario.py data.py model.py train.py ckpt.py audit.py gen.py
   conformal.py evaluate.py features.py jobs.py testing.py
@@ -59,6 +60,9 @@ tests/
   test_train.py   aigi_train units + CPU/gloo 2-rank end-to-end (OOM/NaN fault injection)
   test_v22.py     regressions for the v2.2 QA pass (dataset layouts, balance, DDP, evaluation)
   test_v23.py     regressions for the v2.3 hardening pass (shortcuts, leakage, T2/T3 protocol, resume)
+  test_chain.py   overnight chain: stage graph, kernel metadata, advance/resume decisions (Kaggle faked)
+tools/
+  kaggle_chain.py  local launcher of the overnight chain (code + creds datasets, push NB-0)
 docs/                      this folder
 ```
 
@@ -85,8 +89,8 @@ Helpers: `load_plan` (+`_plan_id`, code-version check), `plan_df`, `_run_jobs`/`
 
 ```bash
 pip install -e ".[full]" pytest nbclient nbformat ipykernel   # local dev
-pytest -q -m "not slow"          # 91 tests, ~30 s
-pytest -q                        # 95 tests, ~25 min (statistical, CPU training e2e, all 10 notebooks)
+pytest -q -m "not slow"          # 161 tests, ~2 min
+pytest -q                        # 166 tests, ~45 min (statistical, CPU training e2e, all 10 notebooks)
 python tests/run_e2e.py /tmp/fx  # all jobs on the fixture world, prints gate results
 python notebooks/build_notebooks.py   # regenerate notebooks after editing the generator
 ```

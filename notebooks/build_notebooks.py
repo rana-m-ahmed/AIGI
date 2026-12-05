@@ -45,9 +45,29 @@ def _pip(args, secret=""):
         out = (r.stdout + r.stderr)[-3000:]
         raise RuntimeError(out.replace(secret, "***") if secret else out)
 
+def _attached(slug):
+    for c in [f"/kaggle/input/{slug}"] + glob.glob(f"/kaggle/input/*/{slug}") + glob.glob(f"/kaggle/input/datasets/*/{slug}"):
+        if os.path.isdir(c):
+            return c
+    return None
+
+_whl = []
 if not FIXTURE:
+    # Overnight chain: credentials from the private dataset aigi-creds (Kaggle unlinks notebook
+    # Secrets on every API push) and the code from the private dataset aigi-code (wheel + COMMIT).
+    _creds = _attached("aigi-creds")
+    if _creds:
+        import json as _cj
+        for _k, _v in _cj.load(open(os.path.join(_creds, "creds.json"))).items():
+            os.environ.setdefault(_k, str(_v))           # never printed
     for k in ("GITHUB_TOKEN", "HF_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY"):
         _secret(k)
+    _code = _attached("aigi-code")
+    _whl = sorted(glob.glob(os.path.join(_code, "*.whl"))) if _code else []
+if _whl:
+    COMMIT = open(os.path.join(_code, "COMMIT")).read().strip()
+    _pip(["--no-deps", "--force-reinstall", _whl[-1]])
+elif not FIXTURE:
     tok = os.environ.get("GITHUB_TOKEN", "")
     try:
         url = (f"git+https://x-access-token:{tok}@github.com/{REPO}.git@{COMMIT}" if tok
@@ -60,6 +80,7 @@ if not FIXTURE:
         from huggingface_hub import hf_hub_download, list_repo_files
         whl = sorted(f for f in list_repo_files(HF_WHEEL_REPO, token=os.environ.get("HF_TOKEN")) if f.endswith(".whl"))[-1]
         _pip(["--no-deps", "--force-reinstall", hf_hub_download(HF_WHEEL_REPO, whl, token=os.environ.get("HF_TOKEN"))])
+if not FIXTURE:
     # extras only, no dependency resolution: Kaggle's numpy/pandas/torch stay untouched
     _pip(["--no-deps", *__EXTRAS__])
     # record the EXACT commit that was installed (a branch name like "main" is not reproducible)
@@ -76,9 +97,8 @@ if not FIXTURE:
         print("WARNING: COMMIT =", repr(COMMIT), "is a branch, not a SHA. Notebooks of one run may")
         print("install DIFFERENT code. Pin the SHA", os.environ["AIGI_CODE_VERSION"], "in every notebook.")
         print("=" * 78)
-    for _k in ("KAGGLE_USERNAME", "KAGGLE_KEY"):
-        if not os.environ.get(_k):
-            print(f"NOTE: secret {_k} missing: outputs cannot be published automatically")
+    if not os.environ.get("KAGGLE_USERNAME") or not (os.environ.get("KAGGLE_KEY") or os.environ.get("KAGGLE_API_TOKEN")):
+        print("NOTE: Kaggle credentials missing: outputs cannot be published automatically")
 
 import importlib, aigi_ingest
 from aigi_ingest import jobs, env as aenv__TRAIN_IMPORT__
@@ -328,6 +348,75 @@ GPU_NBS = {
         ],
     },
 }
+
+
+# ------------------------------------------------------------------ overnight chain (one account)
+# Stage notebooks for aigi_ingest.chain: same SETUP, unattended body, then chain.advance(). They are
+# build artefacts tied to one commit (written into the aigi-code dataset), not committed notebooks.
+
+CHAIN_NB0 = '''from aigi_ingest import chain
+plan_dir = "/kaggle/working/aigi-plan-v1"
+try:
+    res = jobs.nb0_plan(plan_dir, reviewed_table=None, publish=False, log=LOG)          # phase A
+    if res["status"] == "needs_review":
+        rev = os.path.join(plan_dir, "family_table_REVIEWED.csv")
+        excl = jobs.auto_review_conservative(res["draft"], rev)                       # unattended review
+        LOG(f"auto-review: {len(excl)} flagged training generators EXCLUDED: {excl['gen'].tolist()[:80]}")
+        res = jobs.nb0_plan(plan_dir, reviewed_table=rev, publish=PUBLISH, log=LOG)   # phase B
+    out = {"complete": res["status"] == "planned"}
+except Exception as e:
+    out = {"complete": False, "error": f"{type(e).__name__}: {str(e)[:400]}"}
+    LOG(f"!! NB-0 failed: {out['error']}")
+print(chain.advance("nb0_plan", out, log=LOG))
+assert out["complete"], out'''
+
+
+def chain_ingest(fn: str) -> str:
+    return f'''from aigi_ingest import chain
+aenv.preflight(aenv.load_env(require_hf=False), log=LOG)
+try:
+    res = jobs.{fn}(plan_dir=PLAN_DIR, out_dir=None, publish=PUBLISH, log=LOG)
+    out = {{"complete": bool(res["complete"])}}
+    print("complete:", res["complete"], "| GB:", res["gb"])
+except Exception as e:
+    out = {{"complete": False, "error": f"{{type(e).__name__}}: {{str(e)[:400]}}"}}
+    LOG(f"!! {fn} failed: {{out['error']}}")
+print(chain.advance("{fn}", out, log=LOG))
+assert out["complete"], out'''
+
+
+CHAIN_NB6 = '''from aigi_ingest import chain
+import json
+res = jobs.nb6_merge(publish=PUBLISH, log=LOG)
+print(json.dumps(res.get("drop_reasons_by_label", {}), indent=1))
+LOG(f"blocking gates failed: {res['blocking_failed']}")
+if not res["blocking_failed"]:
+    # unattended: every blocking gate passed; D10 (contact sheets) stays for the morning review
+    jobs.publish_manifest(res["out"], human_ok=True, log=LOG)
+out = {"complete": not res["blocking_failed"], "no_retry": True}
+print(chain.advance("nb6_merge", out, log=LOG))
+assert out["complete"], res["blocking_failed"]'''
+
+CHAIN_BODIES = {"nb0_plan": CHAIN_NB0, "nb1_openfake": chain_ingest("nb1_openfake"), "nb2_cf": chain_ingest("nb2_cf"),
+                "nb3_reals": chain_ingest("nb3_reals"), "nb4_pairs": chain_ingest("nb4_pairs"),
+                "nb5_eval": chain_ingest("nb5_eval"), "nb6_merge": CHAIN_NB6}
+
+
+def build_chain_nb(name: str) -> nbf.NotebookNode:
+    d = NB6 if name == "nb6_merge" else NBS[name]
+    return build_nb(f"chain-{name}", {"title": d["title"] + " (overnight chain)", "time": d["time"],
+                                      "inputs": "attached by aigi_ingest.chain (credentials, code, inputs)",
+                                      "body": [("code", CHAIN_BODIES[name])]})
+
+
+def build_chain(out_dir: str, t0: float) -> list[str]:
+    os.makedirs(out_dir, exist_ok=True)
+    for name in CHAIN_BODIES:
+        nbf.write(build_chain_nb(name), os.path.join(out_dir, f"{name}.ipynb"))
+    import json
+    with open(os.path.join(out_dir, "chain.json"), "w") as f:
+        json.dump({"t0": t0, "commit": COMMIT_PIN, "stages": list(CHAIN_BODIES)}, f)
+    return list(CHAIN_BODIES)
 
 
 def main() -> None:
