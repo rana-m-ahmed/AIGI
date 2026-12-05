@@ -48,14 +48,29 @@ def resolve_roots(datasets, roots: dict | None = None, input_dir: str = "/kaggle
     return out
 
 
-def attach_paths(df: pd.DataFrame, roots: dict, offsets_cache: str | None = None, log=print) -> pd.DataFrame:
+def step_geometry(global_batch: int, world: int, micro_batch: int, min_mb: int = 2) -> tuple[int, int]:
+    """(micro_batch, accum) with world * micro_batch * accum == global_batch EXACTLY: the largest
+    divisor of global_batch / world that is <= micro_batch (and >= min_mb when possible). A step then
+    always means the same number of images, so a resume with a smaller micro-batch (OOM ceiling,
+    different probe) keeps the LR schedule, the image budget and the validation cadence."""
+    if global_batch % world:
+        raise ValueError(f"global_batch {global_batch} is not divisible by world size {world}")
+    per = global_batch // world
+    divs = [d for d in range(1, per + 1) if per % d == 0]
+    ok = [d for d in divs if min(min_mb, per) <= d <= max(micro_batch, min(min_mb, per))]
+    mb = max(ok) if ok else min(divs)
+    return mb, per // mb
+
+
+def attach_paths(df: pd.DataFrame, roots: dict, offsets_cache: str | None = None, log=print,
+                 write_cache: bool = True) -> pd.DataFrame:
     df = df.copy()
     root = resolve_roots(df["dataset"].unique(), roots)
     df["path"] = [os.path.join(root[d], s) for d, s in zip(df["dataset"], df["shard_rel"])]
     missing = sorted({p for p in df["path"].unique() if not os.path.exists(p)})
     if missing:
         raise FileNotFoundError(f"{len(missing)} shard(s) missing, e.g. {missing[:3]}; attach the datasets")
-    off = build_offsets(sorted(df["path"].unique()), offsets_cache, log=log)
+    off = build_offsets(sorted(df["path"].unique()), offsets_cache, log=log, write=write_cache)
     df = df.merge(off[["sample", "path", "offset", "size"]], on=["sample", "path"], how="left")
     bad = df["offset"].isna().sum()
     if bad:
@@ -156,8 +171,8 @@ class StepBatchSampler:
                 if self.single_cdf is not None:
                     k = int(self.single[self._draw(self.single_cdf, rng)])
                     mem = self.members[k]
-                else:
-                    mem = mem[: room]
+                else:   # which member survives is a coin flip, never "always the first (real) one"
+                    mem = list(rng.permutation(mem))[: room]
             s = h64(self.seed, step, a, self.rank, k)
             out.extend((int(i), s) for i in mem)
         return out
@@ -179,8 +194,14 @@ def augment(arr: np.ndarray, seed: int, cfg: DataCfg) -> np.ndarray:
     """Label-independent: every draw depends only on `seed` (shared by a pair's members)."""
     rng = np.random.default_rng(seed)
     u = rng.random(8)
-    im = Image.fromarray(arr)
     h, w = arr.shape[:2]
+    if u[7] < cfg.p_shift and cfg.shift_max > 0:
+        # grid-phase shift (reflect pad + crop back): the JPEG/latent grid of the stored 8-aligned crop
+        # moves off the patch grid, as in arbitrarily cropped test images. Same shift for pair members.
+        dx, dy = (int(v) for v in rng.integers(0, cfg.shift_max + 1, 2))
+        if dx or dy:
+            arr = np.pad(arr, ((dy, 0), (dx, 0), (0, 0)), mode="reflect")[:h, :w]
+    im = Image.fromarray(np.ascontiguousarray(arr))
     if u[0] < cfg.p_resize:
         f = rng.uniform(*cfg.resize_f)
         flt = [Image.BILINEAR, Image.BICUBIC, Image.LANCZOS][int(rng.integers(3))]
@@ -193,7 +214,7 @@ def augment(arr: np.ndarray, seed: int, cfg: DataCfg) -> np.ndarray:
     if u[3] < cfg.p_jpeg:
         b = io.BytesIO()
         im.save(b, "JPEG", quality=int(rng.integers(cfg.jpeg_q[0], cfg.jpeg_q[1] + 1)),
-                subsampling=0 if u[5] < 0.3 else 2)
+                subsampling=0 if u[5] < cfg.p_jpeg444 else 2)
         im = Image.open(io.BytesIO(b.getvalue())).convert("RGB")
     elif u[4] < cfg.p_webp:
         b = io.BytesIO()

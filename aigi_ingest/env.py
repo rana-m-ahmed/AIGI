@@ -38,6 +38,31 @@ def secret(name: str, required: bool = True) -> str | None:
     return None
 
 
+def kaggle_run(args: list[str], *, timeout: float | None = 3600) -> subprocess.CompletedProcess:
+    """Run the Kaggle CLI. AIGI_KAGGLE_CLI_PATH (set by the notebook setup) points at an isolated
+    `pip --target` install of a recent CLI, used via `python -m kaggle.cli` with PYTHONPATH set for
+    that one subprocess only, so the kernel's own packages (protobuf, ...) are never shadowed.
+    Auth: KAGGLE_API_TOKEN (new-style token) or KAGGLE_USERNAME + KAGGLE_KEY."""
+    import sys
+    env = dict(os.environ)
+    tgt = os.environ.get("AIGI_KAGGLE_CLI_PATH")
+    if tgt:
+        env["PYTHONPATH"] = tgt + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        cmd = [sys.executable, "-m", "kaggle.cli", *args]
+    else:
+        cmd = ["kaggle", *args]
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+
+
+def redact(text: str) -> str:
+    """Remove every credential value this process knows from `text` before it is logged."""
+    for k in ("KAGGLE_API_TOKEN", "KAGGLE_KEY", "HF_TOKEN", "GITHUB_TOKEN"):
+        v = os.environ.get(k)
+        if v and len(v) >= 8:
+            text = text.replace(v, "***")
+    return text
+
+
 def free_gb(path: str) -> float:
     try:
         return shutil.disk_usage(path).free / 1e9
@@ -73,7 +98,9 @@ class Endpoints:
     hf_fs_root: str = ""                                  # "" -> HfFileSystem; else local root
     hf_http: str = "https://huggingface.co"
     openimages_img: str = "https://open-images-dataset.s3.amazonaws.com/train/{id}.jpg"
-    openimages_ids: str = "https://storage.googleapis.com/openimages/2018_04/image_ids_and_rotation.csv"
+    # the S3 bucket serves the "boxable" train subset only: IDs from image_ids_and_rotation.csv 404 for
+    # ~60 % of train rows (verified 2026-12-05); the boxable list (same header) resolved 28/28
+    openimages_ids: str = "https://storage.googleapis.com/openimages/2018_04/train/train-images-boxable-with-rotation.csv"
     bfree_index: str = "https://www.grip.unina.it/download/prog/B-Free/training_data/"
     kaggle_input: str = KAGGLE_INPUT
     extra: dict = field(default_factory=dict)
@@ -187,19 +214,18 @@ def publish_dataset(folder: str, slug: str, title: str, *, log=print, dry_run: b
         log(f"[publish dry-run] {slug}: {size:.2f} GB, {len(top)} top-level entries")
         return slug
     user = secret("KAGGLE_USERNAME")
-    secret("KAGGLE_KEY")
+    secret("KAGGLE_KEY", required=not os.environ.get("KAGGLE_API_TOKEN"))
     meta = {"title": title, "id": f"{user}/{slug}", "licenses": [{"name": "other"}]}
     with open(os.path.join(folder, "dataset-metadata.json"), "w") as f:
         json.dump(meta, f)
-    exists = subprocess.call(["kaggle", "datasets", "status", f"{user}/{slug}"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
-    cmd = (["kaggle", "datasets", "version", "-p", folder, "-m", f"auto {time.strftime('%Y-%m-%d %H:%M')}",
+    exists = kaggle_run(["datasets", "status", f"{user}/{slug}"], timeout=300).returncode == 0
+    cmd = (["datasets", "version", "-p", folder, "-m", f"auto {time.strftime('%Y-%m-%d %H:%M')}",
             "-r", "tar"] if exists else
-           ["kaggle", "datasets", "create", "-p", folder, "-r", "tar"])
+           ["datasets", "create", "-p", folder, "-r", "tar"])
     for attempt in range(3):
-        log(f"[publish] {' '.join(cmd)}  ({size:.2f} GB)")
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        log(r.stdout[-2000:] + r.stderr[-2000:])
+        log(f"[publish] kaggle {' '.join(cmd)}  ({size:.2f} GB)")
+        r = kaggle_run(cmd, timeout=None)
+        log(redact(r.stdout[-2000:] + r.stderr[-2000:]))
         if r.returncode == 0:
             return f"{user}/{slug}"
         time.sleep(30 * (attempt + 1))

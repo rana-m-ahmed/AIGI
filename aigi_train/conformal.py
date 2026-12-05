@@ -61,10 +61,11 @@ def coverage_check(real_scores, groups, eps, min_n, reps: int = 200, seed: int =
     rng = np.random.default_rng(seed)
     real_scores, groups = np.asarray(real_scores), np.asarray(groups)
     res_g, res_m = [], []
+    half_n = max(1, min_n // 2)    # halves are half as big: same groups get their own threshold as deployed
     for _ in range(reps):
         m = rng.random(len(real_scores)) < 0.5
         tg = conformal_threshold(real_scores[m], eps)
-        tm = mondrian_thresholds(real_scores[m], groups[m], eps, min_n)
+        tm = mondrian_thresholds(real_scores[m], groups[m], eps, half_n)
         fg = (real_scores[~m] > tg).astype(float)
         fm = apply_thresholds(real_scores[~m], groups[~m], tm).astype(float)
         dg = pd.Series(fg).groupby(groups[~m]).mean()
@@ -73,5 +74,5 @@ def coverage_check(real_scores, groups, eps, min_n, reps: int = 200, seed: int =
         res_m.append(dm)
     g = pd.concat(res_g, axis=1).mean(axis=1)
     m = pd.concat(res_m, axis=1).mean(axis=1)
-    return {"eps": eps, "global_fpr_by_group": g.round(4).to_dict(), "mondrian_fpr_by_group": m.round(4).to_dict(),
+    return {"eps": eps, "split_min_n": half_n, "global_fpr_by_group": g.round(4).to_dict(), "mondrian_fpr_by_group": m.round(4).to_dict(),
             "global_worst": float(g.max()), "mondrian_worst": float(m.max())}

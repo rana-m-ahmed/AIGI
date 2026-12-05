@@ -114,8 +114,31 @@ _RULES: list[tuple[str, str, str, object]] = [
 # Community Forensics `architecture` values -> family, used when no name rule matches. Its 4,800
 # open generators are mostly Hugging Face fine-tunes with free-form names; without this fallback
 # nearly all of them would land in "unknown" (excluded) or in the manual review queue.
-ARCH_FAMILY = {"latdiff": ("other-latent", None, True),     # no base cap: free-form fine-tunes "pixdiff": ("pixel-diffusion", "pixel", False),
+ARCH_FAMILY = {"latdiff": ("other-latent", None, True),     # no base cap: free-form fine-tunes
+               "pixdiff": ("pixel-diffusion", "pixel", False),
                "gan": ("GAN", "gan", False)}
+
+
+def norm_gen(s: object) -> str:
+    """Generator-name key across naming schemes: "Flux.2 Klein" / "flux.2-klein-9b" /
+    "black-forest-labs/FLUX.2-klein-9B" -> lowercase alphanumerics only."""
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def t3_match(names: Iterable[object], t3_keys: set[str], min_len: int = 6) -> tuple[str | None, str]:
+    """('exact' | 'overlap' | None, matched T3 key). exact = a normalised name equals a T3 key;
+    overlap = a T3 key (>= min_len) occurs inside the name, or the name (>= min_len) is a prefix of
+    a T3 key ("flux2klein" vs "flux2klein9b"). Overlaps are T3 BY DEFAULT and flagged for review:
+    a held-out generator must never reach training because two datasets spell it differently."""
+    ks = [norm_gen(n) for n in names if norm_gen(n)]
+    for k in ks:
+        if k in t3_keys:
+            return "exact", k
+    for k in ks:
+        for t in t3_keys:
+            if (len(t) >= min_len and t in k) or (len(k) >= min_len and t.startswith(k)):
+                return "overlap", t
+    return None, ""
 
 
 def suggest_family(gen: str) -> tuple[str, str, object, bool]:
@@ -126,12 +149,17 @@ def suggest_family(gen: str) -> tuple[str, str, object, bool]:
     return "unknown", "unknown", None, True
 
 
-def family_table(gens: pd.DataFrame, t3_gens: set[str]) -> pd.DataFrame:
-    """gens: columns source, gen, n (+ optional arch). Produces the DRAFT table a person must
-    review. A name rule wins; otherwise a known architecture (CF) gives the family, unflagged:
-    commercial T2 families always come from name rules, which run first."""
+def family_table(gens: pd.DataFrame, t3_gens: set[str], core_sources: tuple = ("openfake", "openfake-test")
+                 ) -> pd.DataFrame:
+    """gens: columns source, gen, n (+ optional arch, gen_base). Produces the DRAFT table a person
+    must review. A name rule wins; otherwise a known architecture (CF) gives the family, unflagged:
+    commercial T2 families always come from name rules, which run first. Rows of other sources
+    (Civitai, CF, GenImage) whose name or base model matches a T3 generator under a different
+    spelling are T3 (exact normalised match) or T3 + flagged (overlap)."""
     rows = []
     has_arch = "arch" in gens.columns
+    has_base = "gen_base" in gens.columns
+    t3_keys = {norm_gen(g) for g in t3_gens if norm_gen(g)}
     for r in gens.itertuples(index=False):
         fam, base, vae, needs = suggest_family(r.gen)
         arch = str(getattr(r, "arch", "") or "").lower() if has_arch else ""
@@ -139,19 +167,27 @@ def family_table(gens: pd.DataFrame, t3_gens: set[str]) -> pd.DataFrame:
         if fam == "unknown" and arch in ARCH_FAMILY:
             fam, base, vae = ARCH_FAMILY[arch]
             needs, note = False, f"family from architecture={arch}"
+        gbase = getattr(r, "gen_base", None) if has_base else None
+        fuzzy, hit = (None, "") if r.source in core_sources else t3_match([r.gen, gbase], t3_keys)
         # T3 membership wins: e.g. midjourney-7 is test-only, so it stays out of T2 and training
-        role = "t3" if r.gen in t3_gens else ("t2" if fam in T2_FAMILIES else "train")
-        if fam == "unknown":
+        role = "t3" if (r.gen in t3_gens or fuzzy) else ("t2" if fam in T2_FAMILIES else "train")
+        if fuzzy:
+            note = f"T3 generator under another name ({fuzzy}: {hit})"
+            needs = needs or fuzzy == "overlap"
+        if fam == "unknown" and role != "t3":
             role = "excluded"
         rows.append({"source": r.source, "gen": r.gen, "n_indexed": int(r.n), "family": fam,
                      "base": base, "vae": vae, "role": role, "needs_review": bool(needs),
-                     "reviewed": False, "note": ""})
+                     "reviewed": False, "note": note,
+                     "gen_base": None if gbase is None or gbase != gbase else str(gbase)})
     df = pd.DataFrame(rows).sort_values(["needs_review", "family", "gen"], ascending=[False, True, True])
     return df.reset_index(drop=True)
 
 
 def load_reviewed_table(path: str) -> pd.DataFrame:
-    df = pd.read_csv(path)
+    # all strings, no NA parsing: generator names such as "None", "NA" or "1.5" must stay names
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    df["base"] = df["base"].where(~df["base"].isin(["", "None", "nan"]), None)
     req = {"source", "gen", "family", "base", "vae", "role", "reviewed"}
     if not req <= set(df.columns):
         raise ValueError(f"family table missing columns {req - set(df.columns)}")
@@ -260,9 +296,12 @@ def split_by_hash(df: pd.DataFrame, key_col: str, counts: dict[str, int]) -> dic
 
 # ------------------------------------------------------------------ survey / benchmark
 
-def format_distribution(surveys: Iterable[dict], weights: dict[str, float] | None = None) -> list[list]:
+def format_distribution(surveys: Iterable[dict], weights: dict[str, float] | None = None,
+                        min_qf: int = 0) -> list[list]:
     """surveys: dicts with source, fmt, qf, sub, lossless. Returns [[qf|None, sub|None, w], ...]
-    where each source contributes in proportion to `weights` (its share of the block's reals)."""
+    where each source contributes in proportion to `weights` (its share of the block's reals).
+    Survey only reals that PASSED the gates, and give min_qf = the QF gate: a bin no stored real can
+    have (QF below the gate, grayscale JPEG with no chroma) must not be given to fakes."""
     by_src: dict[str, list[dict]] = defaultdict(list)
     for s in surveys:
         by_src[s["source"]].append(s)
@@ -271,6 +310,8 @@ def format_distribution(surveys: Iterable[dict], weights: dict[str, float] | Non
         w = (weights or {}).get(src, 1.0) / len(lst)
         for s in lst:
             if s.get("fmt") in ("JPEG", "MPO") and s.get("qf") is not None:
+                if int(s["qf"]) < min_qf:
+                    continue
                 acc[(int(s["qf"]), s.get("sub"))] += w
             elif s.get("lossless"):
                 acc[(None, None)] += w

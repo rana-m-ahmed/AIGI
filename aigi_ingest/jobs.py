@@ -2,6 +2,7 @@
 logic is version-controlled, unit-tested and identical between fixture tests and Kaggle."""
 from __future__ import annotations
 
+import csv
 import glob
 import hashlib
 import io
@@ -24,6 +25,19 @@ from .spec import spec as make_spec
 from .writer import Caps, ShardWriter
 
 Log = Callable[[str], None]
+
+# The 11 h watchdog is per SESSION (one notebook kernel), not per job: NB-1 runs 5 jobs and NB-5
+# 4 groups, and a fresh max_hours per job would run into Kaggle's hard 12 h kill without a clean stop.
+_SESSION_T0 = float(os.environ.get("AIGI_SESSION_T0") or time.time())
+
+
+def session_deadline(cfg: Config) -> float:
+    return _SESSION_T0 + cfg.run.max_hours * 3600
+
+
+def scratch_need(env, cfg: Config, job: str) -> float:
+    """Free scratch GB a job refuses to start without (config.RunCfg); none in the fixture world."""
+    return 0.0 if env.fixture else float(getattr(cfg.run, f"scratch_gb_{job}"))
 
 
 def _h01(s: str) -> float:
@@ -94,6 +108,21 @@ def approve_unflagged(draft_csv: str, out_csv: str) -> pd.DataFrame:
     return d[d["needs_review"].astype(bool)]
 
 
+def auto_review_conservative(draft_csv: str, out_csv: str) -> pd.DataFrame:
+    """Unattended review (overnight chain): rule-matched rows are accepted as drafted; every row
+    flagged needs_review that would TRAIN is excluded instead (never trained on, never evaluated),
+    flagged t2/t3 rows stay held out. Cannot leak a held-out generator into training; costs only
+    training diversity. Returns the rows it excluded (review them later)."""
+    d = pd.read_csv(draft_csv, dtype=str, keep_default_na=False)
+    flagged = d["needs_review"].str.lower().isin(["true", "1", "yes"])
+    to_excl = flagged & (d["role"] == "train")
+    d.loc[to_excl, "role"] = "excluded"
+    d.loc[to_excl, "note"] = (d.loc[to_excl, "note"] + "; " if "note" in d else "") + "auto-excluded (flagged)"
+    d["reviewed"] = "True"
+    d.to_csv(out_csv, index=False)
+    return d[to_excl]
+
+
 # =============================================================================== NB-0
 
 def _of_norm(df: pd.DataFrame, cols: dict, source: str) -> pd.DataFrame:
@@ -116,7 +145,7 @@ def _cf_norm(df: pd.DataFrame, cols: dict, fake_label: str = "1") -> pd.DataFram
     if not vals <= {"0", "1", "real", "fake"}:
         raise ValueError(f"Community Forensics: unexpected label values {sorted(vals)[:10]}")
     is_fake = lab.isin([str(fake_label).lower(), "fake"])
-    if cols.get("arch") in df:
+    if cols.get("arch") in df and df[cols["arch"]].notna().any():     # absent column = filled with None
         arch_real = df[cols["arch"]].astype(str).str.strip().str.lower().eq("real")
         disagree = float((arch_real == is_fake).mean())
         if disagree > 0.01:
@@ -125,8 +154,10 @@ def _cf_norm(df: pd.DataFrame, cols: dict, fake_label: str = "1") -> pd.DataFram
     out = pd.DataFrame({"path": df["path"], "rg": df["rg"], "row": df["row"], "rg_bytes": df["rg_bytes"],
                         "gen": df[cols["gen"]].astype(str),
                         "label": np.where(is_fake, "fake", "real"),
-                        "arch": df[cols["arch"]].astype(str) if cols.get("arch") in df else "",
-                        "real_src": df[cols["real_src"]].astype(str),
+                        "arch": df[cols["arch"]].fillna("").astype(str) if cols.get("arch") in df else "",
+                        # reals: real_source is "N/A" in the release; the real dataset (FFHQ, VISION, COCO,
+                        # LandscapesHQ) is their model_name. Fakes: real_source = the prompt source.
+                        "real_src": np.where(is_fake, df[cols["real_src"]].astype(str), df[cols["gen"]].astype(str)),
                         "nsfw": df[cols["nsfw"]].astype(str).str.lower().isin(["true", "1", "yes"])
                         if cols.get("nsfw") in df else False,
                         "fmt": df[cols["fmt"]].astype(str) if cols.get("fmt") in df else ""})
@@ -144,11 +175,15 @@ def _civitai_index(fs, files: list[str], of: dict, okw: dict, log: Log) -> pd.Da
     if gen is None:
         raise KeyError(f"no generator column {of['civitai_gen_cols']} in {names}")
     cols = {**of["cols"], "gen": gen}
-    want = [cols[k] for k in ("gen", "label", "sha", "prompt", "date")]
+    # the other name columns (e.g. base_model) travel along: T3 matching checks every spelling
+    alt = [c for c in of["civitai_gen_cols"] if c != gen and c in names]
+    want = [cols[k] for k in ("gen", "label", "sha", "prompt", "date")] + alt
     df = planning.index_files(fs, files, want, open_kw=okw, log=log,
-                              optional=[cols[k] for k in ("label", "sha", "prompt", "date")])
+                              optional=[cols[k] for k in ("label", "sha", "prompt", "date")] + alt)
     df[cols["label"]] = df[cols["label"]].fillna("fake")
-    return _of_norm(df, cols, "openfake-civitai")
+    out = _of_norm(df, cols, "openfake-civitai")
+    out["gen_base"] = df[alt[0]].astype(str).where(df[alt[0]].notna(), None) if alt else None
+    return out
 
 
 def _clean_obj(df: pd.DataFrame) -> pd.DataFrame:
@@ -163,7 +198,7 @@ def _clean_obj(df: pd.DataFrame) -> pd.DataFrame:
 def _local_files(root: str, pattern: str) -> list[str]:
     exts = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".JPEG", ".JPG", ".PNG")
     files = sorted(glob.glob(os.path.join(root, pattern), recursive=True))
-    return [f for f in files if f.endswith(exts)]
+    return [f for f in files if f.endswith(exts) and not _hidden(os.path.relpath(f, root))]
 
 
 def _eocd_entries(part_url: str, sess) -> int | None:
@@ -311,7 +346,9 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     gens = pd.concat([
         of_tr[of_tr.label != of["real_label"]].groupby("gen").size().rename("n").reset_index().assign(source="openfake"),
         of_te[of_te.label != of["real_label"]].groupby("gen").size().rename("n").reset_index().assign(source="openfake-test"),
-        of_cv[of_cv.label != of["real_label"]].groupby("gen").size().rename("n").reset_index().assign(source="openfake-civitai"),
+        (of_cv[of_cv.label != of["real_label"]].assign(gen_base=of_cv.get("gen_base"))
+         .groupby("gen").agg(n=("gen", "size"), gen_base=("gen_base", "first")).reset_index()
+         .assign(source="openfake-civitai")),
         cf_idx[cf_idx.label == "fake"].groupby("gen").agg(n=("gen", "size"), arch=("arch", "first"))
         .reset_index().assign(source="cf"),
     ], ignore_index=True)
@@ -407,7 +444,7 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
             ms.append(r.ms)
             okn += r.status == "ok"
             reasons[r.reason or "ok"] += 1
-            if label == "real":
+            if label == "real" and r.status == "ok":     # survey only reals that can be stored
                 s = run_item({"key": f"sv-{src}-{i}", "kind": "survey", "raw": raw, "meta": {}})
                 if s.survey:
                     surveys.append({**s.survey, "source": src, "block": block})
@@ -421,26 +458,31 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     init_worker(cfg_tmp.to_json())
     of_re = of_tr[(of_tr.label == of["real_label"]) & (of_tr.gen.isin(of["real_models_allowed"]))]
     of_re = of_re[(of_re.date == "") | (of_re.date < of["real_date_max"]) | of_re.date.isin(["None", "nan"])]
-    run_sample(fetch_parquet_sample(of_re, 120, of_cols["img"], "openfake-real"), "openfake-real", "real", "B")
-    run_sample(fetch_parquet_sample(of_tr_f[of_tr_f.role == "train"], 60, of_cols["img"], "openfake-fake"),
+    bn = S["bench_n"]
+    run_sample(fetch_parquet_sample(of_re, bn["openfake-real"], of_cols["img"], "openfake-real"), "openfake-real", "real", "B")
+    run_sample(fetch_parquet_sample(of_tr_f[of_tr_f.role == "train"], bn["openfake-fake"], of_cols["img"], "openfake-fake"),
                "openfake-fake", "fake", "B")
     cf_cols = cf["cols"]
     cf_a = attach(cf_idx, "cf")
     cf_fake_pool = cf_a[(cf_a.label == "fake") & (cf_a.role == "train") & (~cf_a.nsfw)]
     cf_real_pool = cf_a[(cf_a.label == "real") & (~cf_a.nsfw)]
     run_sample(fetch_parquet_sample(cf_real_pool[~cf_real_pool.real_src.str.contains(cf["vision_rcal_regex"], case=False)],
-                                    80, cf_cols["img"], "cf-real"), "cf-real", "real", "B")
-    run_sample(fetch_parquet_sample(cf_fake_pool, 60, cf_cols["img"], "cf-fake"), "cf-fake", "fake", "B")
+                                    bn["cf-real"], cf_cols["img"], "cf-real"), "cf-real", "real", "B")
+    run_sample(fetch_parquet_sample(cf_fake_pool, bn["cf-fake"], cf_cols["img"], "cf-fake"), "cf-fake", "fake", "B")
 
     # Open Images: deterministic ID sample from the public ID list (streamed, never stored whole)
     oi = S["openimages"]
     oi_ids = cached("openimages_ids", lambda: _openimages_ids(env, sess, oi["id_hash_frac"], log))
-    oi_bench = [httpio.get_bytes(env.endpoints.openimages_img.format(id=i), sess)
-                for i in oi_ids["ImageID"].head(80)]
+    oi_bench = []
+    for i in oi_ids["ImageID"].head(S["bench_n"]["openimages"]):
+        try:                          # one dead ID must not end a 40-minute NB-0 run
+            oi_bench.append(httpio.get_bytes(env.endpoints.openimages_img.format(id=i), sess))
+        except Exception as e:  # noqa: BLE001
+            log(f"  Open Images benchmark: skipped {i} ({type(e).__name__})")
     run_sample(oi_bench, "openimages", "real", "B")
     wa_root = _find_input(env, S["wikiart"]["slug"], required=False)
     wa_files = _local_files(wa_root, S["wikiart"]["glob"]) if wa_root else []
-    run_sample([open(p, "rb").read() for p in wa_files[:60]], "wikiart", "real", "B")
+    run_sample([open(p, "rb").read() for p in wa_files[:bn["wikiart"]]], "wikiart", "real", "B")
 
     # B-Free (block C reals for the survey) + listing
     bf = _bfree_listing(env, sess, S["bfree"], log)
@@ -448,14 +490,14 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     if bf["pairs"]:
         import zipfile
         rz = zipfile.ZipFile(httpio.open_remote(bf["pairs"][0]["real_url"], sess))
-        for p in bf["pairs"][:60]:
+        for p in bf["pairs"][:bn["bfree-real"]]:
             bf_real_raw.append(rz.read(p["real_member"]))
     run_sample(bf_real_raw, "bfree-real", "real", "C")
 
     w = {"openfake-real": 15, "openimages": 20, "cf-real": 5, "wikiart": 5}
-    dist_b = planning.format_distribution([s for s in surveys if s["block"] == "B"], w)
+    dist_b = planning.format_distribution([s for s in surveys if s["block"] == "B"], w, min_qf=cfg.gate.min_qf)
     dist_c = planning.format_distribution([s for s in surveys if s["source"] in ("bfree-real", "openimages")],
-                                          {"bfree-real": 12.5, "openimages": 2.5})
+                                          {"bfree-real": 12.5, "openimages": 2.5}, min_qf=cfg.gate.min_qf)
     if not dist_b or not dist_c:
         raise RuntimeError("real-format survey produced no data")
     cfg.real_format_dist = {"B": dist_b, "C": dist_c}
@@ -468,18 +510,27 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     pr = lambda k: bench.get(k, {}).get("pass_rate", S["pass_rate_default"])  # noqa: E731
     ov = S["overproduce"]
     plans: dict[str, pd.DataFrame] = {}
-    of_train_f = of_tr_f[(of_tr_f.role == "train") & (~of_tr_f.prompt_key.isin(eval_prompts))]
-    need = _need(q["B-fake"], pr("openfake-fake"), ov)
-    plans["openfake_B_fake"] = _greedy(of_train_f, need, max(30, need // max(1, of_train_f.gen.nunique()) * 2), None, seed)
-    cv_f = attach(of_cv[of_cv.label != of["real_label"]], "openfake-civitai")
-    cv_f = cv_f[(cv_f.role == "train") & (~cv_f.prompt_key.isin(eval_prompts))]
-    plans["openfake_civitai_fake"] = _greedy(cv_f, _need(q["civitai-fake"], pr("openfake-fake"), ov), 200, None, seed)
+    # reals FIRST: OpenFake fakes were generated from the captions of its reals, so the captions of
+    # evaluation-side reals (T2 reals, R-cal reals) are evaluation prompts too. A training fake made
+    # from a T2 real's caption is a content-matched copy of a test image (I6).
     reals_need = {k: _need(q[k], pr("openfake-real"), ov) for k in ("B-real", "A-win", "R-real", "T2-real")}
     of_re2 = of_re[~of_re.prompt_key.isin(eval_prompts)]
     allr = _greedy(of_re2, sum(reals_need.values()), 10 ** 9, None, seed)
     parts = planning.split_by_hash(allr.assign(k=allr.path + ":" + allr.row.astype(str)), "k", reals_need)
+    eval_prompts |= set(parts["T2-real"].prompt_key) | set(parts["R-real"].prompt_key)
+    eval_prompts.discard("")
     for k, dfp in parts.items():
+        if k in ("B-real", "A-win"):       # training-side reals with an evaluation real's caption: out
+            dfp = dfp[~dfp.prompt_key.isin(eval_prompts)]
         plans[f"openfake_{k.replace('-', '_')}"] = dfp.drop(columns=["k"])
+    of_train_f = of_tr_f[(of_tr_f.role == "train") & (~of_tr_f.prompt_key.isin(eval_prompts))]
+    need = _need(q["B-fake"], pr("openfake-fake"), ov)
+    plans["openfake_B_fake"] = _greedy(of_train_f, need, max(of["cap_gen_min"], need // max(1, of_train_f.gen.nunique()) * 2),
+                                       None, seed)
+    cv_f = attach(of_cv[of_cv.label != of["real_label"]], "openfake-civitai")
+    cv_f = cv_f[(cv_f.role == "train") & (~cv_f.prompt_key.isin(eval_prompts))]
+    plans["openfake_civitai_fake"] = _greedy(cv_f, _need(q["civitai-fake"], pr("openfake-fake"), ov), of["civitai_cap_gen"],
+                                             None, seed)
     plans["openfake_T2_fake"] = t2_fake
     plans["openfake_T3_fake"], plans["openfake_T3_real"], plans["openfake_T3_reddit"] = t3_fake, t3_real, t3_reddit
 
@@ -499,7 +550,7 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
 
     oq = oi["quota"]
     oi_need = {k: _need(oq[k], pr("openimages"), ov) for k in ("B-real", "A-win", "C-win", "R-social")}
-    oi_sel = oi_ids.iloc[80:]                          # benchmark images excluded
+    oi_sel = oi_ids.iloc[S["bench_n"]["openimages"]:]   # benchmark images excluded
     if len(oi_sel) < sum(oi_need.values()):
         raise RuntimeError(f"only {len(oi_sel)} Open Images IDs sampled; raise SPEC openimages.id_hash_frac")
     oi_sel = oi_sel.head(sum(oi_need.values()))
@@ -508,7 +559,7 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
 
     if wa_files:
         wq = S["wikiart"]["quota"]
-        wsel = [p for p in wa_files[60:] if _h01("wa" + p) < 1.0]
+        wsel = [p for p in wa_files[bn["wikiart"]:] if _h01("wa" + p) < 1.0]
         wneed = {k: _need(wq[k], pr("wikiart"), ov) for k in wq}
         wdf = pd.DataFrame({"file": [os.path.relpath(p, wa_root) for p in wsel]})
         wdf = wdf.assign(_h=wdf.file.map(lambda s: _h01("wa2" + s))).sort_values("_h").head(sum(wneed.values()))
@@ -521,8 +572,9 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
         gdf = attach(gi_files[gi_files.gen.isin(g["keep_generators"])], "genimage")
         gdf = gdf[gdf.role == "train"]
         gdf = gdf.assign(path=gdf.gen, rg=0, row=range(len(gdf)), rg_bytes=0)
-        plans["genimage_B_fake"] = _greedy(gdf, _need(g["quota"]["B-fake"], 0.9, ov),
-                                           max(1, _need(g["quota"]["B-fake"], 0.9, ov) // max(1, gdf.gen.nunique()) + 1), None, seed)
+        pa = S["pass_rate_assumed"]
+        plans["genimage_B_fake"] = _greedy(gdf, _need(g["quota"]["B-fake"], pa, ov),
+                                           max(1, _need(g["quota"]["B-fake"], pa, ov) // max(1, gdf.gen.nunique()) + 1), None, seed)
     else:
         log("  WARNING: tiny-genimage not attached: its non-SD generators (ADM, GLIDE, VQDM) will be missing")
 
@@ -550,7 +602,7 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     already_aligned = bool(bk_real == bk_real and bk_fake == bk_fake and bk_real > 1.02
                            and (bk_fake - 1) >= 0.7 * (bk_real - 1))
     aligned = f"blockiness real {bk_real:.3f} / fake {bk_fake:.3f}"
-    dda_frac = min(1.0, _need(d["quota"]["A-pair"], 0.9, ov) / max(1, total_pairs))
+    dda_frac = min(1.0, _need(d["quota"]["A-pair"], S["pass_rate_assumed"], ov) / max(1, total_pairs))
     dda_plan = {"part_urls": part_urls, "frac": dda_frac, "real_regex": d["real_regex"],
                 "fake_regex": d["fake_regex"], "already_aligned": already_aligned,
                 "peek_names": names[:40], "peek_real": n_real, "peek_fake": n_fake, "blockiness": aligned,
@@ -560,7 +612,7 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     if names and (n_real == 0 or n_fake == 0):
         log("  WARNING: DDA real/fake name rules matched nothing in the peek; fix SPEC['dda'] regexes:\n    "
             + "\n    ".join(names[:15]))
-    need = _need(S["bfree"]["quota"]["C-pair"], 0.9, ov)
+    need = _need(S["bfree"]["quota"]["C-pair"], S["pass_rate_assumed"], ov)
     bfp = pd.DataFrame(bf["pairs"])
     if len(bfp):
         bfp["_h"] = bfp.key.map(lambda s: _h01("bf" + s))
@@ -598,18 +650,23 @@ def _openimages_ids(env: envmod.Env, sess, frac: float, log: Log) -> pd.DataFram
     buf = b""
     header = None
     ri = None
-    for chunk in httpio.stream(env.endpoints.openimages_ids, sess):
+    def chunks():
+        yield from httpio.stream(env.endpoints.openimages_ids, sess)
+        yield b"\n"                      # the last line has no trailing newline
+    for chunk in chunks():
         buf += chunk
         *lines, buf = buf.split(b"\n")
         for ln in lines:
+            if not ln.strip():
+                continue
             if header is None:
                 header = ln.decode().strip().split(",")
                 ii, si = header.index("ImageID"), header.index("Subset")
                 ri = header.index("Rotation") if "Rotation" in header else None
                 continue
-            parts = ln.decode("utf-8", "replace").rstrip("\r").split(",")
+            parts = next(csv.reader([ln.decode("utf-8", "replace").rstrip("\r")]), [])   # quoted titles hold commas
             n += 1
-            rot = parts[ri].strip() if ri is not None and len(parts) > ri else ""
+            rot = parts[ri].strip().lower() if ri is not None and len(parts) > ri else ""
             if rot not in ("", "0", "0.0", "nan"):
                 n_rot += 1
                 continue          # rotation direction is not documented reliably: exclude, never guess
@@ -798,7 +855,7 @@ def _run_jobs(out_dir: str, jobs: list[tuple[str, Callable, int | None]], cfg: C
                         dedup=dedup)
         log(f"== {prefix}: resuming after {len(w.done_batches)} committed batches" if w.done_batches else f"== {prefix}")
         try:
-            summaries[prefix] = pipeline.run(fn(w.done_batches), w, cfg, log=log)
+            summaries[prefix] = pipeline.run(fn(w.done_batches), w, cfg, log=log, deadline=session_deadline(cfg))
         finally:
             summaries["_meta"] = {"plan_id": plan_id, "complete": False, "code_version": cfg.code_version}
             _save_json(os.path.join(out_dir, "summaries.json"), summaries)
@@ -972,7 +1029,10 @@ def _bfree_masks(url: str | None, scratch: str, log: Log) -> dict[str, list[int]
         os.replace(path + ".tmp", path)
     boxes: dict[str, list[int]] = {}
     with zipfile.ZipFile(path) as z:
-        for n in z.namelist():
+        # the archive holds mask/<id>.png AND bbox/<id>.png under the same name: the real mask is
+        # read LAST so it wins (the bbox variant is the diffcat box, a few px larger)
+        names = sorted(z.namelist(), key=lambda n: ("/mask/" in "/" + n.lower(), n))
+        for n in names:
             if n.endswith("/"):
                 continue
             stem = os.path.splitext(os.path.basename(n))[0].split("_")[0]
@@ -1003,14 +1063,14 @@ def nb4_pairs(*, plan_dir=None, out_dir=None, log: Log = print, publish=True) ->
     d, plan, cfg = load_plan(env, plan_dir, log)
     S = plan["spec"]
     out = out_dir or _out_dir("aigi-src-pairs")
-    scratch = envmod.pick_scratch(min_gb=20)
+    scratch = envmod.pick_scratch(min_gb=scratch_need(env, cfg, "pairs"))
     dd = plan["dda"]
     look = _coco_qf_lookup(env, S, log)
     from .transforms import rng_for, sample_format
 
     def wanted(name: str):
-        if name.endswith("/"):
-            return None
+        if name.endswith("/") or not name.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+            return None                      # e.g. .vscode/settings.json inside each folder
         stem = os.path.splitext(os.path.basename(name))[0]
         if _h01("dda" + stem) >= dd["frac"]:
             return None
@@ -1061,12 +1121,29 @@ def _label_by_regex(path: str, rules: dict) -> str | None:
     return None
 
 
+_LABEL_DIR = re.compile(r"^(0_real|1_fake|real|fake|ai|reals?|fakes?)$", re.I)
+
+
+def _hidden(name: str) -> bool:
+    """Hidden files/folders (.ipynb_checkpoints, __MACOSX, .DS_Store): never evaluation images."""
+    return any(p.startswith(".") or p == "__MACOSX" for p in name.replace("\\", "/").split("/"))
+
+
+def _eval_gen(name: str, src: str) -> str:
+    """Generator of an evaluation archive member: the first folder below the archive root that is
+    not a label folder (AIGI-Now/<gen>/<subset>/1_fake/x.jpg -> <gen>; EvalGEN/<gen>/x.jpg -> <gen>)."""
+    dirs = [d for d in name.replace("\\", "/").split("/")[:-1] if d and not _LABEL_DIR.match(d)]
+    if len(dirs) >= 2:
+        return dirs[1]
+    return dirs[0] if dirs else src
+
+
 def _zip_eval_batches(url: str, sess, *, src: str, role: str, rules: dict | None, fixed_label: str | None,
                       cap: int, prefix: str, done: set, extra_fn=None):
     import zipfile
     z = zipfile.ZipFile(httpio.open_remote(url, sess))
     exts = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
-    names = [n for n in z.namelist() if n.lower().endswith(exts)]
+    names = [n for n in z.namelist() if n.lower().endswith(exts) and not _hidden(n)]
     rows = []
     for n in names:
         lab = fixed_label or _label_by_regex(n, rules)
@@ -1091,7 +1168,7 @@ def _zip_eval_batches(url: str, sess, *, src: str, role: str, rules: dict | None
         items = []
         for n, lab in chosen[ci:ci + 48]:
             m = {"source": src, "path": n, "row": 0, "label": lab, "block": role.upper(), "role": role,
-                 "stratum": f"{role.upper()}-{lab}-{src}", "gen": n.split("/")[-2] if "/" in n else src}
+                 "stratum": f"{role.upper()}-{lab}-{src}", "gen": _eval_gen(n, src)}
             if extra_fn:
                 m.update(extra_fn(n))
             items.append({"key": f"{src}:{n}", "kind": "original", "raw": z.read(n), "meta": m})
@@ -1123,10 +1200,10 @@ def _tar_eval_batches(url: str, sess, *, src: str, role: str, rules: dict, cap: 
     batch, ci = [], 0
     with tarfile.open(fileobj=raw, mode="r|*") as t:
         for m in t:
-            if not m.isfile() or not m.name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+            if not m.isfile() or not m.name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) or _hidden(m.name):
                 continue
             lab = _label_by_regex(m.name, rules)
-            gen = m.name.split("/")[-2] if "/" in m.name else src
+            gen = _eval_gen(m.name, src)
             # per-(label, generator) cap: archives are usually ordered by generator folder, so a
             # plain first-N would keep only the first generators
             if lab is None or per_label[(lab, gen)] >= per_gen_cap or sum(
@@ -1137,7 +1214,7 @@ def _tar_eval_batches(url: str, sess, *, src: str, role: str, rules: dict, cap: 
             batch.append({"key": f"{src}:{m.name}", "kind": "original", "raw": data,
                           "meta": {"source": src, "path": m.name, "row": 0, "label": lab, "block": role.upper(),
                                    "role": role, "stratum": f"{role.upper()}-{lab}-{src}",
-                                   "gen": m.name.split("/")[-2] if "/" in m.name else src}})
+                                   "gen": gen}})
             if len(batch) == 48:
                 k = f"{prefix}#{ci}"
                 if k not in done:
@@ -1155,7 +1232,7 @@ def nb5_eval(*, plan_dir=None, out_dir=None, log: Log = print, publish=True) -> 
     of = S["openfake"]
     fs, img = env.hf_fs(), of["cols"]["img"]
     # each group is published and deleted before the next: ~30 GB covers the largest group
-    out = out_dir or os.path.join(envmod.pick_scratch(min_gb=30 if not env.fixture else 0), "aigi-eval-v1")
+    out = out_dir or os.path.join(envmod.pick_scratch(min_gb=scratch_need(env, cfg, "eval")), "aigi-eval-v1")
     sess = httpio.session(env.hf_token)
     J = [("t2-of-fake", _parquet_job(env, fs, plan_df(d, "openfake_T2_fake"), img, src="openfake", kind="original",
                                      label="fake", block="T2", role="t2", stratum="T2-fake-openfake"), None),
@@ -1180,14 +1257,14 @@ def nb5_eval(*, plan_dir=None, out_dir=None, log: Log = print, publish=True) -> 
     an = E["aigi_now"]
     J.append(("t2-aiginow", lambda done: _tar_eval_batches(
         env.hf_url(an["repo"], an["file"]), sess, src="aigi-now", role="t2",
-        rules={"real_regex": r"(?:^|/)(real|0_real)(?:/|$)", "fake_regex": r"(?:^|/)(fake|1_fake|ai)(?:/|$)"},
-        cap=E["max_per_set"], prefix="aiginow", done=done), None))
+        rules={"real_regex": an["real_regex"], "fake_regex": an["fake_regex"]},
+        cap=E["max_per_set"], prefix="aiginow", done=done, per_gen_cap=an["per_gen_cap"]), None))
     ab = E["aigibench"]
     for f in ab["files"]:
         nm = os.path.splitext(os.path.basename(f))[0].lower()
         J.append((f"t3-aigibench-{nm}", (lambda f, nm: lambda done: _zip_eval_batches(
             env.hf_url(ab["repo"], f), sess, src=f"aigibench-{nm}", role="t3",
-            rules={"real_regex": r"(?:^|/)(0_real|real)(?:/|$)", "fake_regex": r"(?:^|/)(1_fake|fake)(?:/|$)"},
+            rules={"real_regex": ab["real_regex"], "fake_regex": ab["fake_regex"]},
             fixed_label=None, cap=E["max_per_set"], prefix=f"ab-{nm}", done=done))(f, nm), None))
     for slug, rules in E["local_sets"].items():
         root = _find_input(env, slug, required=False)
@@ -1225,6 +1302,11 @@ def nb5_eval(*, plan_dir=None, out_dir=None, log: Log = print, publish=True) -> 
     for g, jobs_g in groups.items():
         slug_g = f"aigi-eval-v1-{g}"
         out_g = os.path.join(out, g) if env.fixture else os.path.join(os.path.dirname(out), slug_g)
+        done_g = _eval_group_done(env, g, slug_g, plan["_plan_id"])
+        if done_g:     # published in an earlier session with this plan: never redone / re-published
+            log(f"== {g}: already complete for this plan ({done_g}); skipped")
+            results[g] = {"complete": True, "gb": 0.0, "skipped": done_g, "failed_sources": {}}
+            continue
         guarded = []
         for prefix, fn, cap in jobs_g:     # one failing evaluation source must not sink the rest
             def safe(done, fn=fn, prefix=prefix):
@@ -1254,7 +1336,36 @@ def nb5_eval(*, plan_dir=None, out_dir=None, log: Log = print, publish=True) -> 
     return {"complete": complete, "groups": results, "gb": sum(r["gb"] for r in results.values())}
 
 
+def _eval_group_done(env: envmod.Env, g: str, slug_g: str, plan_id: str) -> str | None:
+    """Where a COMPLETE summaries.json of evaluation group g for this plan_id exists: this
+    session's /kaggle/working/eval-summaries, an attached previous NB-5 output, or the attached
+    published dataset itself. None if the group still has to run."""
+    cands = [os.path.join(envmod.KAGGLE_WORKING, "eval-summaries", f"{g}.json")]
+    root = env.endpoints.kaggle_input
+    cands += glob.glob(os.path.join(root, "**", "eval-summaries", f"{g}.json"), recursive=True)
+    cands += glob.glob(os.path.join(root, slug_g, "**", "summaries.json"), recursive=True)
+    for c in cands:
+        try:
+            with open(c) as f:
+                meta = json.load(f).get("_meta", {})
+        except Exception:  # noqa: BLE001
+            continue
+        if meta.get("plan_id") == plan_id and meta.get("complete"):
+            return c
+    return None
+
+
 # =============================================================================== NB-6
+
+def expected_eval_groups(env: envmod.Env, S: dict) -> list[str]:
+    """Eval groups NB-6 must see for D7. t2/t3-openfake/t3-bench always exist (built from HF);
+    t3-local exists only when local evaluation sets are available, so it is required only when one
+    of SPEC.eval.local_sets is attached here too (a user without local sets must still pass D7)."""
+    groups = ["t2", "t3-openfake", "t3-bench"]
+    if any(_find_input(env, s, required=False) for s in S["eval"]["local_sets"]):
+        groups.append("t3-local")
+    return groups
+
 
 def nb6_merge(*, inputs: dict[str, str] | None = None, plan_dir=None, out_dir=None, log: Log = print,
               publish=True, integrity_frac: float = 1.0, eval_integrity_frac: float = 0.1,
@@ -1262,15 +1373,18 @@ def nb6_merge(*, inputs: dict[str, str] | None = None, plan_dir=None, out_dir=No
     env = envmod.load_env(require_hf=False)
     d, plan, cfg = load_plan(env, plan_dir, log)
     S = plan["spec"]
+    missing_eval: list[str] = []
     if inputs is None:
         inputs = {s: _find_input(env, s) for s in
                   ("aigi-src-openfake", "aigi-src-cf", "aigi-src-reals", "aigi-src-pairs")}
-        for g in ("t2", "t3-openfake", "t3-bench", "t3-local"):
+        for g in expected_eval_groups(env, S):
             p = _find_input(env, f"aigi-eval-v1-{g}", required=False)
             if p:
                 inputs[f"aigi-eval-v1-{g}"] = p
             else:
-                log(f"  WARNING: aigi-eval-v1-{g} not attached: leakage checks against it are skipped")
+                missing_eval.append(f"aigi-eval-v1-{g}")
+                log(f"  WARNING: aigi-eval-v1-{g} not attached: D7 will FAIL (eval look-alikes cannot be "
+                    "removed from training without it)")
     out = out_dir or (os.path.join(envmod.KAGGLE_WORKING, "aigi-manifest-v1") if envmod.on_kaggle()
                       else os.path.join(envmod.pick_scratch(), "aigi-manifest-v1"))
     os.makedirs(out, exist_ok=True)
@@ -1286,7 +1400,8 @@ def nb6_merge(*, inputs: dict[str, str] | None = None, plan_dir=None, out_dir=No
     t3g = set(fam.loc[fam.role == "t3", "gen"]) | set(plan.get("t3_gens", []))
     t2f = set(planning.T2_FAMILIES)
     tr_fake = train[train.label == "fake"]
-    leak_gen = sorted(set(tr_fake.gen.dropna()) & t3g)
+    t3k = {planning.norm_gen(g) for g in t3g if planning.norm_gen(g)}
+    leak_gen = sorted(g for g in set(tr_fake.gen.dropna()) if g in t3g or planning.norm_gen(g) in t3k)
     leak_fam = sorted(set(tr_fake.family.dropna()) & t2f)
     ep = set(pd.read_parquet(os.path.join(d, "eval_prompt_keys.parquet")).prompt_key)
     leak_prompt = int(train.get("prompt_key", pd.Series(dtype=str)).fillna("").isin(ep - {""}).sum())
@@ -1325,8 +1440,10 @@ def nb6_merge(*, inputs: dict[str, str] | None = None, plan_dir=None, out_dir=No
                                                            "visible_drops_by_label": vis_drops,
                                                            "visible_model": plan.get("watermark")}))
     leak_img = dd_drops[dd_drops.reason.str.startswith("leak")] if len(dd_drops) else dd_drops
-    gates.append(merge.Gate("D7 leakage", not leak_gen and not leak_fam and leak_prompt == 0, True,
-                            {"t3_generators_in_train": leak_gen, "t2_families_in_train": leak_fam,
+    gates.append(merge.Gate("D7 leakage", not leak_gen and not leak_fam and leak_prompt == 0 and not missing_eval,
+                            True,
+                            {"missing_eval_datasets": missing_eval,
+                             "t3_generators_in_train": leak_gen, "t2_families_in_train": leak_fam,
                              "prompt_overlap_rows": leak_prompt,
                              "eval_lookalikes_removed_from_train": int(len(leak_img))}))
     reals = train[train.label == "real"]

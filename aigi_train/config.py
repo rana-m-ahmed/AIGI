@@ -47,6 +47,7 @@ class DataCfg:
     p_flip: float = 0.5
     p_jpeg: float = 0.3
     jpeg_q: tuple = (65, 100)
+    p_jpeg444: float = 0.3               # share of augmentation JPEGs written 4:4:4 (else 4:2:0)
     p_webp: float = 0.05
     webp_q: tuple = (70, 100)
     p_resize: float = 0.2                # down-then-up resample (social media chain)
@@ -55,6 +56,9 @@ class DataCfg:
     blur_sigma: tuple = (0.2, 1.2)
     p_noise: float = 0.05
     noise_sigma: tuple = (1.0, 4.0)      # in 0..255 units
+    p_shift: float = 0.25                # grid-phase shift: stored crops are 8-aligned, so the source
+    shift_max: int = 15                  # JPEG grid always sits on the 16-px patch grid; in-the-wild
+                                         # crops do not. Reflect-padded shift of 0..shift_max px (x, y)
 
 
 @dataclass
@@ -75,6 +79,8 @@ class OptimCfg:
     pair_rank_margin: float = 1.0
     scaler_init: float = 2.0 ** 14
     scaler_growth_interval: int = 500
+    scaler_floor: float = 2.0 ** 4       # never let the loss scale collapse below this (fp16 grads underflow)
+    ema_warmup: int = 10                 # EMA decay = min(ema_decay, (1 + step) / (ema_warmup + step))
 
 
 @dataclass
@@ -88,6 +94,13 @@ class RunCfg:
     nonfinite_burst_frac: float = 0.2    # skipped (overflowed) steps / flags_every: logged as a warning only
     eval_every_images: int = 200_000     # held-out validation (all ranks, EMA weights) every N images
     nonfinite_loss_burst_frac: float = 0.1   # non-finite LOSSES / flags_every above which fp32 escalates
+    session_hours: float = 11.5          # Kaggle session budget seen by nb8_train (12 h hard limit)
+    session_reserve_hours: float = 0.4   # kept free at the end for the final checkpoint + saving the version
+    launch_attempts: int = 4             # fresh torchrun relaunches after OOM / hang / crash
+    min_micro_batch: int = 2             # a pair must always fit in a micro-batch
+    audit_margin: float = 0.5            # fp16 activation audit: max |act| must stay below margin * 65504
+    probe_headroom: float = 0.82         # batch probe: use at most this share of GPU memory
+    budget_efficiency: float = 0.85      # throughput -> images per session (data loading, checkpoints)
 
 
 @dataclass
@@ -105,6 +118,7 @@ class EvalCfg:
     crops: int = 5                       # native-resolution 256 px crops per image (TTA)
     agg: str = "mean"                    # mean | max over crop logits
     eps: tuple = (0.05, 0.01)            # target false-positive rates
+    select_eps: float = 0.05             # model selection (T2 only): Mondrian TPR at this eps, tie -> T2 AUC
     mondrian_min_n: int = 60             # per-condition calibration size; smaller groups pool
     bootstrap: int = 1000
     qf_bands: tuple = (0, 70, 85, 95, 101)        # JPEG QF band edges ([lo, hi)); lossless = own band

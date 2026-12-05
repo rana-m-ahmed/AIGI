@@ -134,13 +134,14 @@ def preflight(cfg: TrainConfig, index_paths: list[str], roots: dict | None, out_
     ds = CropDataset(rows, cfg.data, cfg.model.img_size, augment_on=False)
     model = Detector(cfg.model).to(dev)
     rep: dict = {"device": str(dev)}
-    rep["audit"] = activation_audit(model, real_batches(ds, 3, 8), dev)
+    rep["audit"] = activation_audit(model, real_batches(ds, 3, 8), dev, margin=cfg.run.audit_margin)
     log(f"fp16 audit: level {rep['audit']['chosen_level']} {rep['audit']['levels'][-1]}")
     mk = random_batch_fn(cfg.model.img_size)
-    rep["probe"] = batch_probe(model, mk, dev)
+    rep["probe"] = batch_probe(model, mk, dev, headroom=cfg.run.probe_headroom)
     mb = rep["probe"].get("micro_batch") or cfg.optim.micro_batch
     rep["img_s_per_gpu"] = round(throughput(model, mk, dev, mb, steps=3 if dev.type == "cpu" else 8), 2)
-    rep["reachable_images_this_session"] = budget(rep["img_s_per_gpu"], max(1, n_gpu), hours_left)
+    rep["reachable_images_this_session"] = budget(rep["img_s_per_gpu"], max(1, n_gpu), hours_left,
+                                                  efficiency=cfg.run.budget_efficiency)
     rep["sessions_needed"] = round(cfg.optim.total_images / max(1, rep["reachable_images_this_session"]), 2)
     log(f"micro-batch {mb}, {rep['img_s_per_gpu']} img/s/GPU, ~{rep['reachable_images_this_session']:,} images "
         f"this session; {rep['sessions_needed']} sessions for {cfg.optim.total_images:,}")
@@ -160,6 +161,8 @@ def launch(spec_path: str, nproc: int, *, attempts: int = 4, log=print, env_extr
            "--max_restarts=0", "-m", "aigi_train.train", "--spec", spec_path]
     env = {**os.environ, "OMP_NUM_THREADS": "2", "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
            "PYTHONUNBUFFERED": "1", **(env_extra or {})}
+    if os.name == "nt":            # Windows torch wheels lack libuv; the c10d store must not request it
+        env.setdefault("USE_LIBUV", "0")
     code = -1
     for a in range(attempts):
         log(f"launch attempt {a + 1}/{attempts}: " + " ".join(cmd[2:]))
@@ -178,12 +181,13 @@ def launch(spec_path: str, nproc: int, *, attempts: int = 4, log=print, env_extr
 
 def nb8_train(*, manifest_dir: str | None = None, gen_dir: str | None = None, roots: dict | None = None,
               out_dir: str | None = None, overrides: dict | None = None, name: str = "dinov3l-lora",
-              session_hours: float = 11.5, do_preflight: bool = True, device: str | None = None,
+              session_hours: float | None = None, do_preflight: bool = True, device: str | None = None,
               workers: int | None = None, log=print, _fault: dict | None = None) -> dict:
     t0 = time.time()
     cfg = TrainConfig(name=name)
     if overrides:
         apply_overrides(cfg, overrides)
+    session_hours = float(session_hours if session_hours is not None else cfg.run.session_hours)
     md = _manifest_dir(manifest_dir)
     index = [os.path.join(md, "train_index.parquet")]
     gd = gen_dir or find_input("gen_index.parquet")
@@ -203,7 +207,8 @@ def nb8_train(*, manifest_dir: str | None = None, gen_dir: str | None = None, ro
             _save_json(pf_path, json.load(f))
     pf = json.load(open(pf_path)) if os.path.exists(pf_path) else None
     if pf is None and do_preflight:
-        pf = preflight(cfg, index, roots, out_dir, hours_left=session_hours - 0.5, n_gpu=n_gpu, log=log)
+        pf = preflight(cfg, index, roots, out_dir, hours_left=session_hours - cfg.run.session_reserve_hours,
+                       n_gpu=n_gpu, log=log)
         _save_json(pf_path, pf)
     if pf:
         if cfg.model.fp32_level < 0:
@@ -218,9 +223,11 @@ def nb8_train(*, manifest_dir: str | None = None, gen_dir: str | None = None, ro
     _idx = pd.concat([pd.read_parquet(p) for p in index], ignore_index=True)
     attach_paths(training_rows(_idx, cfg.data.blocks), roots or {}, os.path.join(out_dir, "offsets.parquet"), log=log)
     del _idx
-    cfg.run.max_hours = max(0.05, min(cfg.run.max_hours, session_hours - (time.time() - t0) / 3600 - 0.4))
+    left = session_hours - (time.time() - t0) / 3600 - cfg.run.session_reserve_hours
+    cfg.run.max_hours = max(0.05, min(cfg.run.max_hours, left))
+    # absolute: every relaunch (OOM, hang) inherits the SAME end time instead of a fresh max_hours
     spec = {"cfg": json.loads(cfg.to_json()), "index": index, "roots": roots or {}, "out_dir": out_dir,
-            "resume_dirs": rdirs, "device": device}
+            "resume_dirs": rdirs, "device": device, "deadline_epoch": time.time() + cfg.run.max_hours * 3600}
     if workers is not None:
         spec["workers"] = workers
     if _fault:
@@ -228,7 +235,8 @@ def nb8_train(*, manifest_dir: str | None = None, gen_dir: str | None = None, ro
     sp = os.path.join(out_dir, "run_spec.json")
     _save_json(sp, spec)
     cfg.save(os.path.join(out_dir, "config.json"))
-    code = launch(sp, max(1, n_gpu) if device == "cuda" else int(os.environ.get("AIGI_CPU_RANKS", 2)), log=log)
+    code = launch(sp, max(1, n_gpu) if device == "cuda" else int(os.environ.get("AIGI_CPU_RANKS", 2)),
+                  attempts=cfg.run.launch_attempts, log=log)
     st = json.load(open(os.path.join(out_dir, "STATUS.json"))) if os.path.exists(os.path.join(out_dir, "STATUS.json")) else {}
     res = {"exit_code": code, **st, "out_dir": out_dir, "preflight": pf}
     if code == 0 and not st.get("complete"):
@@ -247,82 +255,158 @@ def _eval_rows(manifest_dir: str, roots: dict | None, out_dir: str, roles=("rcal
     return attach_paths(e, roots or {}, os.path.join(out_dir, "eval_offsets.parquet"))
 
 
-def t3_looks(out_dir: str, input_dir: str = "/kaggle/input") -> int:
-    """T3 looks so far: the highest count in this output OR any attached previous NB-9 output.
-    Each Kaggle session starts with an empty /kaggle/working, so a counter kept only there would
-    reset and the 3-look limit could be bypassed by simply re-running the notebook."""
-    paths = [os.path.join(out_dir, "t3_looks.json")] + glob.glob(os.path.join(input_dir, "**", "t3_looks.json"),
-                                                                  recursive=True)
+def t3_looks(out_dir: str, input_dir: str = "/kaggle/input", working_dir: str = "/kaggle/working") -> int:
+    """T3 looks so far: the highest count in this output, any other output in this session's
+    working dir, OR any attached previous NB-9 output. Each Kaggle session starts with an empty
+    /kaggle/working, so a counter kept only there would reset and the 3-look limit could be
+    bypassed by re-running the notebook (or by pointing out_dir elsewhere)."""
+    paths = [os.path.join(out_dir, "t3_looks.json")]
+    for root in (input_dir, working_dir):
+        if root and os.path.isdir(root):
+            paths += glob.glob(os.path.join(root, "**", "t3_looks.json"), recursive=True)
     n = 0
     for p in paths:
         try:
-            n = max(n, int(json.load(open(p))["looks"]))
+            with open(p) as f:
+                n = max(n, int(json.load(f)["looks"]))
         except Exception:  # noqa: BLE001
             pass
     return n
 
 
+def _model_keys(paths: list[str]) -> list[str]:
+    """Unique, stable names: '<dataset or run dir>/<parent dir>' (two runs may share NAME)."""
+    keys = []
+    for p in paths:
+        parts = os.path.normpath(p).split(os.sep)
+        k = "/".join(parts[-3:-1]) if len(parts) >= 3 else (os.path.basename(os.path.dirname(p)) or "model")
+        base, i = k, 1
+        while k in keys:
+            i += 1
+            k = f"{base}#{i}"
+        keys.append(k)
+    return keys
+
+
+def ensemble_scores(scored: dict, cols: list[str]) -> pd.DataFrame:
+    """Mean of per-model scores, each z-scored with THAT model's clean R-cal REAL scores (mean/std
+    of column 'score'), applied identically to every score column (clean and perturbed), so all
+    columns of the ensemble live on one scale. Rows are aligned by sample."""
+    names = sorted(scored)
+    base = scored[names[0]].set_index("sample")
+    acc = {c: 0.0 for c in cols}
+    for n in names:
+        d = scored[n].set_index("sample").reindex(base.index)
+        r = d[(d.role == "rcal") & (d.y == 0)]["score"]
+        mu, sd = float(r.mean()), float(r.std()) + 1e-8
+        for c in cols:
+            acc[c] = acc[c] + (d[c] - mu) / sd
+    out = base.copy()
+    for c in cols:
+        out[c] = acc[c] / len(names)
+    return out.reset_index()
+
+
+def select_on_t2(reports: dict, ecfg) -> tuple[str, dict]:
+    """Model selection on T2 ONLY: Mondrian TPR on T2 at eps = ecfg.select_eps, ties broken by T2
+    AUC. Returns (best name, {name: (metric, auc)})."""
+    vals = {}
+    for nm, rep in reports.items():
+        e = rep["eps"].get(str(ecfg.select_eps), {}).get("t2", {})
+        tpr = (e.get("mondrian") or {}).get("tpr")
+        auc = (e.get("global") or {}).get("auc")
+        f = lambda v: -1.0 if v is None or v != v else float(v)  # noqa: E731
+        vals[nm] = (f(tpr), f(auc))
+    best = max(sorted(vals), key=lambda k: vals[k])
+    return best, vals
+
+
 def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | None = None, roots: dict | None = None,
                  out_dir: str | None = None, report_t3: bool = False, robustness: tuple = (),
                  pretrained: bool | None = None, max_per_role: int | None = None, input_dir: str = "/kaggle/input",
+                 working_dir: str = "/kaggle/working", ensemble: bool = True, eval_overrides: dict | None = None,
                  log=print) -> dict:
+    """Score R-cal + T2 with every model (and their z-scored ensemble), select ONE candidate on T2,
+    and only then -- if report_t3 -- score and report T3 for that single candidate. The T3 look
+    is recorded BEFORE any T3 image is scored, so a crash cannot leave an uncounted look."""
     import threading
 
     import torch
 
     from .config import EvalCfg
-    from .evaluate import evaluate_scores, load_detector, save_report, score_originals, zscore_by_rcal
+    from .evaluate import evaluate_scores, load_detector, save_report, score_originals
     from .features import matched_subset, nuisance_audit
 
     md = _manifest_dir(manifest_dir)
     out_dir = out_dir or "/kaggle/working/aigi-eval-report"
     os.makedirs(out_dir, exist_ok=True)
     if not model_paths:
-        model_paths = sorted(glob.glob("/kaggle/input/**/final_ema.pt", recursive=True))
+        model_paths = sorted(glob.glob(os.path.join(input_dir, "**", "final_ema.pt"), recursive=True))
     if not model_paths:
         raise FileNotFoundError("attach a training output with final_ema.pt")
     looks_p = os.path.join(out_dir, "t3_looks.json")
-    looks = t3_looks(out_dir, input_dir)
+    looks = t3_looks(out_dir, input_dir, working_dir)
     if report_t3 and looks >= 3:
         raise RuntimeError("T3 has been looked at 3 times: it is no longer a clean hold-out")
-    roles = ("rcal", "t2", "t3") if report_t3 else ("rcal", "t2")
-    rows = _eval_rows(md, roots, out_dir, roles, max_per_role)
-    ecfg = EvalCfg()
+    ecfg = apply_overrides(EvalCfg(), eval_overrides or {})
+    rows = _eval_rows(md, roots, out_dir, ("rcal", "t2"), max_per_role)
     n_gpu = gpus()
     devs = [torch.device(f"cuda:{i}") for i in range(n_gpu)] or [torch.device("cpu")]
-    scored: dict = {}
+    keys = _model_keys(list(model_paths))
+    path_of = dict(zip(keys, model_paths))
+    specs = tuple(robustness)
 
-    def work(i, p):
-        dev = devs[i % len(devs)]
-        m = load_detector(p, dev, pretrained=pretrained)
-        sc = score_originals(m, rows, ecfg, dev, log=log)
-        for spec in robustness:
-            r2 = score_originals(m, rows[rows.role.isin(["rcal", "t2"])], ecfg, dev, perturb_spec=spec, log=log)
-            sc = sc.merge(r2[["sample", "score"]].rename(columns={"score": f"score@{spec}"}), on="sample", how="left")
-        scored[os.path.basename(os.path.dirname(p)) or f"m{i}"] = sc
-        del m
+    def score_all(sub: pd.DataFrame, names: list[str], with_robustness: bool) -> dict:
+        res, errs = {}, []
 
-    th = [threading.Thread(target=work, args=(i, p)) for i, p in enumerate(model_paths)]
-    for k in range(0, len(th), len(devs)):          # one model per device at a time
-        for t in th[k:k + len(devs)]:
-            t.start()
-        for t in th[k:k + len(devs)]:
-            t.join()
-    if len(scored) != len(model_paths):
-        raise RuntimeError("a scoring thread failed; see the log above")
-    reports = {}
-    names = list(scored)
-    for nm in names:
-        reports[nm] = evaluate_scores(scored[nm], ecfg, report_t3=report_t3)
-    if len(names) > 1:
-        base = scored[names[0]].copy()
-        base["score"] = sum(zscore_by_rcal(scored[n]).to_numpy() for n in names) / len(names)
-        scored["ensemble"] = base
-        reports["ensemble"] = evaluate_scores(base, ecfg, report_t3=report_t3)
-    best = "ensemble" if "ensemble" in scored else names[0]
+        def work(i, nm):
+            try:
+                dev = devs[i % len(devs)]
+                m = load_detector(path_of[nm], dev, pretrained=pretrained)
+                sc = score_originals(m, sub, ecfg, dev, log=log)
+                for spec in (specs if with_robustness else ()):
+                    r2 = score_originals(m, sub[sub.role.isin(["rcal", "t2"])], ecfg, dev, perturb_spec=spec, log=log)
+                    sc = sc.merge(r2[["sample", "score"]].rename(columns={"score": f"score@{spec}"}),
+                                  on="sample", how="left")
+                res[nm] = sc
+                del m
+            except BaseException as e:  # noqa: BLE001  (re-raised below with the model name)
+                errs.append((nm, e))
+
+        th = [threading.Thread(target=work, args=(i, nm)) for i, nm in enumerate(names)]
+        for k in range(0, len(th), len(devs)):          # one model per device at a time
+            for t in th[k:k + len(devs)]:
+                t.start()
+            for t in th[k:k + len(devs)]:
+                t.join()
+        if errs:
+            nm, e = errs[0]
+            raise RuntimeError(f"scoring failed for model {nm}: {type(e).__name__}: {e}") from e
+        return {k: res[k] for k in sorted(res)}
+
+    cols = ["score"] + [f"score@{s}" for s in specs]
+    scored = score_all(rows, keys, True)
+    names = sorted(scored)
+    if ensemble and len(names) > 1:
+        scored["ensemble"] = ensemble_scores({n: scored[n] for n in names}, cols)
+    reports = {nm: evaluate_scores(d, ecfg, report_t3=False) for nm, d in scored.items()}
+    best, sel = select_on_t2(reports, ecfg)
+    log(f"  selected on T2 (Mondrian TPR @ eps={ecfg.select_eps}, then AUC): {best} {sel[best]}")
+
+    if report_t3:
+        _save_json(looks_p, {"looks": looks + 1, "status": "started", "model": best, "t": time.time()})
+        t3_rows = _eval_rows(md, roots, out_dir, ("t3",), max_per_role)
+        members = names if best == "ensemble" else [best]
+        s3 = score_all(t3_rows, members, False)
+        full_m = {n: pd.concat([scored[n], s3[n]], ignore_index=True) for n in members}
+        scored[best] = ensemble_scores(full_m, cols) if best == "ensemble" else full_m[best]
+        reports[best] = evaluate_scores(scored[best], ecfg, report_t3=True)
+
     sc = scored[best]
     sc = sc[sc["score"].notna()]           # unreadable images are counted in the report, not audited
-    extra = {"nuisance_audit": nuisance_audit(sc[sc.role.isin(["t2", "t3"])]).to_dict("records")}
+    extra = {"selection": {"rule": f"t2 mondrian tpr @ eps={ecfg.select_eps}, tie: t2 auc",
+                           "values": {k: list(v) for k, v in sel.items()}},
+             "nuisance_audit": nuisance_audit(sc[sc.role.isin(["t2", "t3"])]).to_dict("records")}
     for role in ("t2", "t3"):
         d = sc[sc.role == role]
         if len(d) and d.y.nunique() == 2:
@@ -330,7 +414,7 @@ def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | No
             if len(mt) and mt.y.nunique() == 2:
                 extra[f"{role}_condition_matched"] = evaluate_scores(mt.assign(role=role).pipe(
                     lambda x: pd.concat([x, sc[sc.role == "rcal"]])), ecfg, report_t3=(role == "t3"))["eps"]
-    for spec in robustness:
+    for spec in specs:
         col = f"score@{spec}"
         if col in sc:
             d = sc[sc.role == "t2"].dropna(subset=[col])
@@ -339,13 +423,34 @@ def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | No
                 "real_score_shift": float((r[col] - r["score"]).mean()),
                 "t2": evaluate_scores(pd.concat([d.assign(score=d[col]), sc[sc.role == "rcal"]]), ecfg)["eps"]}
     for nm, d in scored.items():
-        d.drop(columns=[c for c in ("path",) if c in d]).to_parquet(os.path.join(out_dir, f"scores_{nm}.parquet"), index=False)
+        if report_t3 and nm != best:
+            d = d[d.role != "t3"]
+        d.drop(columns=[c for c in ("path",) if c in d]).to_parquet(
+            os.path.join(out_dir, f"scores_{nm.replace('/', '__')}.parquet"), index=False)
+    # T3 metrics only for the selected candidate; the others carry rcal/t2 only
     full = {"models": reports, "best": best, **extra}
     save_report(reports[best], out_dir, f"Evaluation ({best})" + (" incl. T3" if report_t3 else ""))
-    _save_json(os.path.join(out_dir, "eval_full.json"), full)
+    _save_json(os.path.join(out_dir, "eval_full.json"), _json_safe(full))
     if report_t3:
-        _save_json(looks_p, {"looks": looks + 1, "t": time.time()})
+        _save_json(looks_p, {"looks": looks + 1, "status": "complete", "model": best, "t": time.time()})
     return full
+
+
+def _json_safe(o):
+    """inf/nan -> None so the JSON is standard (json.dump would write Infinity/NaN)."""
+    import math
+    if isinstance(o, dict):
+        return {str(k): _json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_json_safe(v) for v in o]
+    if isinstance(o, float) and not math.isfinite(o):
+        return None
+    if hasattr(o, "item") and not isinstance(o, (str, bytes)):
+        try:
+            return _json_safe(o.item())
+        except Exception:  # noqa: BLE001
+            return o
+    return o
 
 
 # ------------------------------------------------------------------ E2 (optional, NB-8)
@@ -375,7 +480,8 @@ def e2_bias_probe(*, manifest_dir: str | None = None, roots: dict | None = None,
         apply_overrides(mc, model_overrides)
     dev = torch.device("cuda:0" if gpus() else "cpu")
     model = Detector(mc).to(dev)
-    res = bias_injection_probe(model, arrs, rows["y"].to_numpy().astype(int), dev, kinds=kinds)
+    res = bias_injection_probe(model, arrs, rows["y"].to_numpy().astype(int), dev, kinds=kinds,
+                               groups=rows["group_id"].astype(str).to_numpy())
     os.makedirs(out_dir, exist_ok=True)
     res.to_csv(os.path.join(out_dir, "e2_bias_probe.csv"), index=False)
     log(res.round(3).to_string(index=False))

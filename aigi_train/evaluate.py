@@ -228,10 +228,13 @@ def evaluate_scores(scored: pd.DataFrame, ecfg: EvalCfg, *, report_t3: bool = Fa
              "mondrian_fallback": tm["_fallback"],
              "coverage_check": coverage_check(rcal[score].to_numpy(), rcal["cond"].to_numpy(), eps,
                                               ecfg.mondrian_min_n, reps=100)}
+        calibrated = {k for k in tm if not k.startswith("_")}
         for role in roles:
             d = scored[scored.role == role]
             if d.empty:
                 continue
+            # test conditions with no own R-cal threshold (absent from R-cal, or too small): pooled, unguaranteed
+            e.setdefault("unguaranteed_conditions", {})[role] = sorted(set(map(str, d["cond"])) - calibrated)
             mg = metrics_at(d, tg, score)
             fm = apply_thresholds(d[score].to_numpy(), d["cond"].to_numpy(), tm)
             fg = (d[score].to_numpy() > tg).astype(np.int8)

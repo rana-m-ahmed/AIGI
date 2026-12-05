@@ -1,0 +1,498 @@
+"""v2.3 hardening pass: regressions for every defect fixed in that pass (see docs/decisions.md)."""
+from __future__ import annotations
+
+import json
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+from PIL import Image
+
+from conftest import encode, photo
+
+
+# =============================================================================== Part 1 planning
+
+def test_cf_pixdiff_architecture_maps_to_pixel_diffusion_with_note():
+    from aigi_ingest.planning import ARCH_FAMILY, family_table
+    assert set(ARCH_FAMILY) == {"latdiff", "pixdiff", "gan"}
+    g = pd.DataFrame({"source": "cf", "gen": ["some/pixel-model", "x/thing"], "n": 3, "arch": ["PixDiff", "LatDiff"]})
+    t = family_table(g, set()).set_index("gen")
+    assert t.loc["some/pixel-model", "family"] == "pixel-diffusion"
+    assert t.loc["some/pixel-model", "role"] == "train" and not t.loc["some/pixel-model", "needs_review"]
+    assert t.loc["some/pixel-model", "note"] == "family from architecture=pixdiff"   # reviewers see why
+
+
+# =============================================================================== Part 2 generation
+
+def _win_row(block, f, qf=85, key="gen:k|vae"):
+    return SimpleNamespace(sample="k.win.webp", gblock=block, vae="stabilityai/sd-vae-ft-mse", key=key,
+                           scale_factor=f, item_key="k", qf=qf, subsampling=2, fmt="JPEG",
+                           window_box=[48, 32, 384, 320], border_trim=[0, 0, 0, 0])
+
+
+def _decode(b):
+    from aigi_train.data import decode_rgb
+    return decode_rgb(b)
+
+
+@pytest.mark.parametrize("block,f", [("A", 1.0), ("A", 0.75), ("A", 0.5), ("C", 1.0), ("C", 0.6)])
+def test_generated_pair_members_share_every_nuisance(block, f):
+    """Identity autoencoder: the fake IS the real, so after finish_pair both members must be
+    pixel-identical in every branch. Before v2.3 only the fake went through the up/JPEG/down chain
+    (an extra resample round trip): fakes were ~45 % lower in Laplacian variance when f < 1."""
+    from aigi_train.config import GenCfg
+    from aigi_train.gen import finish_pair
+    from aigi_ingest.transforms import encode_webp_lossless
+    real = photo(320, 384, 11)
+    raw = encode_webp_lossless(real)
+    for k in range(6):                           # several keys: both DDA branches of block A are hit
+        it = finish_pair(_win_row(block, f, key=f"gen:k{k}|vae"), real, raw, real.copy(), GenCfg(), dda_p=0.5)
+        a, b = _decode(it["raw_real"]), _decode(it["raw_fake"])
+        assert a.shape == b.shape
+        assert np.array_equal(a, b), (block, f, k, it["meta"].get("pre_applied_qf"))
+
+
+def test_generated_c_pair_differs_only_inside_the_box():
+    from aigi_train.config import GenCfg
+    from aigi_train.gen import finish_pair
+    from aigi_ingest.transforms import encode_webp_lossless
+    real = photo(320, 384, 12)
+    recon = np.clip(real.astype(int) + 40, 0, 255).astype(np.uint8)
+    it = finish_pair(_win_row("C", 1.0), real, encode_webp_lossless(real), recon, GenCfg(), dda_p=0.5)
+    a, b = _decode(it["raw_real"]).astype(int), _decode(it["raw_fake"]).astype(int)
+    x, y, w, h = it["meta"]["mask_box"]
+    out = np.ones(a.shape[:2], bool)
+    out[max(0, y - 16):y + h + 16, max(0, x - 16):x + w + 16] = False     # JPEG blocks touching the box
+    assert np.abs(a - b)[out].max() == 0
+    assert np.abs(a - b)[y + 8:y + h - 8, x + 8:x + w - 8].mean() > 10
+
+
+def test_max_windows_subset_is_hash_ordered_not_alphabetical():
+    from aigi_train.config import GenCfg
+    from aigi_train.gen import plan_windows
+    w = pd.DataFrame({"sample": [f"{s}:{i:04d}.win.webp" for s in ("a-src", "z-src") for i in range(200)],
+                      "stratum": "A-win-x"})
+    p = plan_windows(w, GenCfg(max_windows=100))
+    assert len(p) == 100 and p["sample"].str.startswith("z-src").sum() > 25
+
+
+# =============================================================================== Part 3 evaluation
+
+def _scored(n=400, shift=2.0, seed=0, cond=("jpeg85-95:420|r512",)):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for role in ("rcal", "t2"):
+        for y in ((0,) if role == "rcal" else (0, 1)):
+            s = rng.normal(shift * y, 1, n)
+            rows.append(pd.DataFrame({"sample": [f"{role}{y}-{i}" for i in range(n)], "role": role, "y": y,
+                                      "score": s, "cond": rng.choice(cond, n), "gen": "g", "source": "s",
+                                      "stratum": f"{role.upper()}-{'fake' if y else 'real'}-s",
+                                      "label": "fake" if y else "real"}))
+    return pd.concat(rows, ignore_index=True)
+
+
+def test_model_selection_uses_t2_only():
+    from aigi_train.config import EvalCfg
+    from aigi_train.evaluate import evaluate_scores
+    from aigi_train.jobs import select_on_t2
+    e = EvalCfg(bootstrap=10)
+    reps = {"weak": evaluate_scores(_scored(shift=0.5), e), "strong": evaluate_scores(_scored(shift=3.0), e)}
+    best, vals = select_on_t2(reps, e)
+    assert best == "strong" and vals["strong"][0] > vals["weak"][0]
+    assert all("t3" not in v for r in reps.values() for v in r["eps"].values())
+
+
+def test_ensemble_puts_every_score_column_on_one_scale():
+    from aigi_train.jobs import ensemble_scores
+    a = _scored(seed=1)
+    a["score@jpeg75"] = a["score"] - 0.3
+    b = a.copy()
+    b["score"], b["score@jpeg75"] = a["score"] * 50 + 7, a["score@jpeg75"] * 50 + 7   # same model, other scale
+    e = ensemble_scores({"m1": a, "m0": b}, ["score", "score@jpeg75"])
+    r = a[(a.role == "rcal") & (a.y == 0)]["score"]
+    z = (a["score"] - r.mean()) / r.std()
+    zp = (a["score@jpeg75"] - r.mean()) / r.std()
+    np.testing.assert_allclose(e.set_index("sample").loc[a["sample"], "score"].to_numpy(), z.to_numpy(), atol=1e-6)
+    np.testing.assert_allclose(e.set_index("sample").loc[a["sample"], "score@jpeg75"].to_numpy(), zp.to_numpy(), atol=1e-6)
+
+
+def test_t3_look_counter_sees_other_outputs_in_this_session(tmp_path):
+    from aigi_train.jobs import t3_looks
+    other = tmp_path / "working" / "elsewhere"
+    other.mkdir(parents=True)
+    (other / "t3_looks.json").write_text(json.dumps({"looks": 2, "status": "started"}))
+    assert t3_looks(str(tmp_path / "working" / "new"), str(tmp_path / "input"), str(tmp_path / "working")) == 2
+
+
+def test_model_keys_are_unique_for_runs_sharing_a_name():
+    from aigi_train.jobs import _model_keys
+    k = _model_keys(["/kaggle/input/a/aigi-train-x/final_ema.pt", "/kaggle/input/b/aigi-train-x/final_ema.pt",
+                     "/kaggle/input/b/aigi-train-x/final_ema.pt"])
+    assert len(set(k)) == 3
+
+
+def test_eval_json_is_standard():
+    from aigi_train.jobs import _json_safe
+    s = json.dumps(_json_safe({"t": float("inf"), "n": np.float32(np.nan), "k": [np.int64(3)]}))
+    assert "Infinity" not in s and "NaN" not in s and '"k": [3]' in s
+
+
+def test_unguaranteed_conditions_are_reported():
+    from aigi_train.config import EvalCfg
+    from aigi_train.evaluate import evaluate_scores
+    sc = _scored()
+    sc.loc[sc.role == "t2", "cond"] = np.where(np.arange((sc.role == "t2").sum()) % 2, "webp|r512", "jpeg85-95:420|r512")
+    rep = evaluate_scores(sc, EvalCfg(bootstrap=10))
+    assert rep["eps"]["0.05"]["unguaranteed_conditions"]["t2"] == ["webp|r512"]
+
+
+def test_coverage_check_tests_groups_that_get_their_own_threshold():
+    from aigi_train.conformal import coverage_check, mondrian_thresholds
+    rng = np.random.default_rng(0)
+    s = rng.normal(0, 1, 90)
+    g = np.array(["a"] * 90)
+    assert "a" in mondrian_thresholds(s, g, 0.05, 60)          # deployed with its own threshold
+    cc = coverage_check(s, g, 0.05, 60, reps=50)
+    assert cc["split_min_n"] == 30 and cc["mondrian_worst"] <= 0.12
+
+
+def test_e2_probe_split_keeps_images_together():
+    from aigi_train.features import group_split
+    groups = np.repeat([f"g{i}" for i in range(300)], 2)
+    te = group_split(len(groups), 0.3, 0, groups)
+    assert pd.Series(te).groupby(groups).nunique().max() == 1 and 0.2 < te.mean() < 0.4
+
+
+def test_training_path_never_imports_features():
+    import subprocess
+    import sys
+    code = ("import sys, aigi_train.train, aigi_train.data, aigi_train.model; "
+            "sys.exit(1 if 'aigi_train.features' in sys.modules else 0)")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    assert subprocess.run([sys.executable, "-c", code], cwd=root).returncode == 0
+
+
+# =============================================================================== tooling
+
+def test_preader_without_pread(tmp_path, monkeypatch):
+    from aigi_train import tario
+    p = tmp_path / "f.bin"
+    p.write_bytes(bytes(range(256)) * 4)
+    monkeypatch.delattr(tario.os, "pread", raising=False)
+    r = tario.PReader()
+    assert r.read(str(p), 300, 10) == (bytes(range(256)) * 4)[300:310]
+    r.close()
+
+
+def test_notebook_generator_is_deterministic_and_pins_commit(tmp_path, monkeypatch):
+    import importlib.util
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    monkeypatch.setenv("AIGI_COMMIT", "0123456789ab")
+    spec = importlib.util.spec_from_file_location("bn", os.path.join(root, "notebooks", "build_notebooks.py"))
+    bn = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bn)
+    a = bn.build_nb("nb0_plan", bn.NBS["nb0_plan"])
+    b = bn.build_nb("nb0_plan", bn.NBS["nb0_plan"])
+    assert [c["id"] for c in a.cells] == [c["id"] for c in b.cells]
+    assert 'COMMIT = "0123456789ab"' in a.cells[1]["source"]
+
+
+# =============================================================================== Part 3 training
+
+@pytest.mark.parametrize("gb,world,mb", [(128, 2, 32), (128, 2, 24), (128, 2, 12), (128, 2, 48), (128, 2, 1),
+                                         (128, 2, 6), (96, 2, 20), (128, 1, 40)])
+def test_step_geometry_always_gives_the_global_batch(gb, world, mb):
+    from aigi_train.data import step_geometry
+    m, a = step_geometry(gb, world, mb, 2)
+    assert world * m * a == gb and m <= max(mb, 2) and m >= 2
+
+
+def test_step_geometry_rejects_indivisible_world():
+    from aigi_train.data import step_geometry
+    with pytest.raises(ValueError):
+        step_geometry(127, 2, 32)
+
+
+def test_pairs_only_sampler_drops_a_random_member_not_always_the_real():
+    from aigi_train.data import StepBatchSampler
+    units = pd.DataFrame({"members": [[2 * i, 2 * i + 1] for i in range(50)], "p": 1 / 50, "n_img": 2})
+    s = StepBatchSampler(units, seed=0, rank=0, micro_batch=3, accum=1)
+    rows = [i for st in range(300) for i, _ in s.batch(st, 0)]
+    odd = np.mean([i % 2 for i in rows])          # odd rows = second (fake) members
+    assert 0.40 < odd < 0.60
+
+
+def test_grid_phase_shift_is_seed_only_and_shared():
+    from aigi_train.config import DataCfg
+    from aigi_train.data import augment
+    c = DataCfg(p_shift=1.0, p_flip=0, p_jpeg=0, p_webp=0, p_resize=0, p_blur=0, p_noise=0)
+    a = photo(256, 256, 3)
+    x1, x2 = augment(a, 7, c), augment(a.copy(), 7, c)
+    assert np.array_equal(x1, x2) and x1.shape == a.shape
+    assert any(not np.array_equal(augment(a, s, c), a) for s in range(5))
+
+
+def test_is_oom_recognises_allocator_runtime_errors():
+    import torch
+    from aigi_train.train import is_oom
+    assert is_oom(torch.cuda.OutOfMemoryError("x"))
+    assert is_oom(RuntimeError("CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling cublasCreate(handle)"))
+    assert not is_oom(RuntimeError("shape mismatch"))
+
+
+def test_read_only_offset_cache_callers_never_write(tmp_path):
+    import tarfile
+    from aigi_train.tario import build_offsets
+    shard = tmp_path / "s.wds"
+    with tarfile.open(shard, "w") as t:
+        p = tmp_path / "a.webp"
+        p.write_bytes(b"x" * 10)
+        t.add(p, arcname="k.c0.webp")
+    cache = tmp_path / "off.parquet"
+    build_offsets([str(shard)], str(cache), write=False)
+    assert not cache.exists()
+    build_offsets([str(shard)], str(cache))
+    m = cache.stat().st_mtime_ns
+    build_offsets([str(shard)], str(cache))        # nothing new: not rewritten
+    assert cache.stat().st_mtime_ns == m
+
+
+# =============================================================================== Part 1 shortcuts / gates
+
+def _grid_phase(arr):
+    """Column phase (0-7) of the strongest 8-periodic luma discontinuity."""
+    g = arr.astype(np.float32).mean(axis=2)
+    d = np.abs(np.diff(g, axis=1)).mean(axis=0)
+    prof = np.array([d[p::8].mean() for p in range(8)])
+    return int((np.argmax(prof) + 1) % 8)
+
+
+def test_border_trim_keeps_the_real_jpeg_grid_at_phase_zero(cfg):
+    """A JPEG real (QF 60) with a 37-px constant left border: before v2.3 the trim was 31 px (JPEG
+    ringing ends the constant run off the grid), leaving the source grid at phase 1 of the 8-aligned
+    crops while matched fakes sit at phase 0 (a label shortcut)."""
+    import io as _io
+    from aigi_ingest.gates import decode_normalize, pixel_gates
+    a = photo(512, 640, 21)
+    a[:, :37] = 255
+    b = _io.BytesIO()
+    Image.fromarray(a).save(b, "JPEG", quality=60, subsampling=2)
+    arr, info = decode_normalize(b.getvalue(), cfg.gate)
+    out, rec = pixel_gates(arr, info, cfg.gate)
+    assert rec["border_trim"][2] == 32
+    assert _grid_phase(out) == 0
+
+
+@pytest.mark.parametrize("orient", [1, 2, 3, 4, 5, 6, 7, 8])
+def test_exif_transpose_realigns_the_jpeg_grid(orient):
+    from aigi_ingest.gates import exif_grid_offset
+    W, H = 203, 141
+    m = {2: Image.FLIP_LEFT_RIGHT, 3: Image.ROTATE_180, 4: Image.FLIP_TOP_BOTTOM, 5: Image.TRANSPOSE,
+         6: Image.ROTATE_270, 7: Image.TRANSVERSE, 8: Image.ROTATE_90}
+    by = np.repeat((np.arange(H) // 16)[:, None], W, 1).astype(np.uint8)
+    bx = np.repeat((np.arange(W) // 16)[None, :], H, 0).astype(np.uint8)
+    ox, oy = exif_grid_offset(orient, W, H, 16)
+    for t in (by, bx):
+        t = np.asarray(Image.fromarray(t).transpose(m[orient])) if orient in m else t
+        t = t[oy:, ox:]
+        hh, ww = (t.shape[0] // 16) * 16, (t.shape[1] // 16) * 16
+        tt = t[:hh, :ww].reshape(hh // 16, 16, ww // 16, 16)
+        assert (tt == tt[:, :1, :, :1]).all()
+
+
+def test_lossy_webp_is_not_a_training_image(cfg):
+    from aigi_ingest import process
+    process.init_worker(cfg.to_json())
+    r = process.run_item({"key": "w", "kind": "single", "raw": encode(photo(400, 500, 2), "WEBP", quality=80),
+                          "meta": {"label": "fake", "block": "B", "stratum": "B-fake-x"}})
+    assert r.status == "drop" and r.reason.startswith("lossy_nonjpeg")
+
+
+def test_unknown_source_subsampling_is_recorded_as_written(cfg):
+    from aigi_ingest import process
+    cfg.real_format_dist = {"B": [[80, None, 1.0]], "C": [[80, None, 1.0]]}
+    process.init_worker(cfg.to_json())
+    r = process.run_item({"key": "s", "kind": "single", "raw": encode(photo(400, 500, 3), "PNG"),
+                          "meta": {"label": "fake", "block": "B", "stratum": "B-fake-x"}})
+    assert r.status == "ok" and r.outputs[0].meta["applied_sub"] == 2
+
+
+def test_format_distribution_drops_bins_below_the_qf_gate():
+    from aigi_ingest.planning import format_distribution
+    d = format_distribution([{"source": "a", "fmt": "JPEG", "qf": 40, "sub": 2},
+                             {"source": "a", "fmt": "JPEG", "qf": 90, "sub": 2}], min_qf=50)
+    assert d == [[90, 2, 1.0]]
+
+
+def test_window_crop_always_inside_its_window():
+    from aigi_ingest.config import CropCfg
+    from aigi_ingest.transforms import Box, window_around
+    c = CropCfg()
+    bad = 0
+    for w in range(256, 700, 13):
+        for h in range(256, 700, 17):
+            for x in range(0, w - 256 + 1, 16):
+                for y in range(0, h - 256 + 1, 48):
+                    x0, y0, ww, wh = window_around(Box(x, y, 256), w, h, c)
+                    bad += not (x0 <= x and x + 256 <= x0 + ww and y0 <= y and y + 256 <= y0 + wh)
+    assert bad == 0
+
+
+def test_writer_discards_a_batch_cut_short_by_an_exception(tmp_path, cfg):
+    from aigi_ingest.process import Output, Result
+    from aigi_ingest.writer import Caps, ShardWriter
+
+    def res(k):
+        return Result(key=k, status="ok",
+                      outputs=[Output("c0", k.encode() * 50, "webp", {"pixel_sha": k, "phash": f"{hash(k) & 0xFFFF:016x}"})],
+                      image_hashes=[{"member": "single", "phash": hash(k) & 0xFFFF, "sha": k}],
+                      item_meta={"stratum": "s"})
+    mk = lambda: ShardWriter(str(tmp_path), "p", shard_bytes=10 ** 9, caps=Caps({}), code_version="t",  # noqa: E731
+                             cfg_json="{}", dedup=False)
+    w = mk()
+    w.add(res("a"))
+    w.end_batch("b0")
+    w.add(res("b"))                 # batch b1 interrupted here
+    w.close(complete=False)
+    w = mk()
+    assert w.done_batches == {"b0"}
+    w.add(res("b"))
+    w.add(res("c"))
+    w.end_batch("b1")
+    w.close(complete=True)
+    m = pd.concat([pd.read_parquet(p) for p in sorted(tmp_path.glob("p-*.manifest.parquet"))])
+    assert sorted(m["sample"]) == ["a.c0.webp", "b.c0.webp", "c.c0.webp"]
+
+
+def test_d3_d4_fail_when_a_block_has_one_class_only():
+    from aigi_ingest.merge import history_gates
+    rows = pd.DataFrame({"sample": [f"k{i}.c0.webp" for i in range(30)], "block": "B", "label": "real",
+                         "control": False, "fmt": "JPEG", "qf": 90, "subsampling": 2, "applied_qf": None,
+                         "scale_factor": 1.0})
+    gates = {g.name: g for g in history_gates(rows)}
+    assert gates["D3 compression history"].passed is False and gates["D4 scaling applied"].passed is False
+    both = pd.concat([rows, rows.assign(label="fake", sample=rows["sample"] + "x")], ignore_index=True)
+    gates = {g.name: g for g in history_gates(both)}
+    assert gates["D3 compression history"].passed and gates["D4 scaling applied"].passed
+
+
+def test_integrity_flags_duplicate_samples(tmp_path):
+    from aigi_ingest.merge import verify_integrity
+    g = verify_integrity(pd.DataFrame({"sample": ["a", "a"], "out_sha": ["x", "x"]}), sample_frac=0.0)
+    assert g.passed is False and g.detail["n_duplicate_samples"] == 1
+
+
+def test_global_dedup_tolerates_missing_phash():
+    from aigi_ingest.merge import global_dedup
+    tr = pd.DataFrame({"group_id": ["g1", "g2"], "source": "cf", "item_key": ["g1", "g2"],
+                       "pixel_sha": ["s1", "s2"], "phash": ["00ff00ff00ff00ff", None]})
+    ev = pd.DataFrame({"group_id": ["e"], "pixel_sha": ["s2"], "phash": [float("nan")]})
+    kept, drops = global_dedup(tr, ev, priority=["cf"])
+    assert list(kept.group_id) == ["g1"] and drops.reason.tolist() == ["leak_eval_exact"]
+
+
+def test_cf_without_architecture_column_does_not_crash():
+    from aigi_ingest.jobs import _cf_norm
+    from aigi_ingest.spec import SPEC
+    df = pd.DataFrame({"path": "p", "rg": 0, "row": range(10), "rg_bytes": 1, "model_name": "m",
+                       "label": ["1"] * 7 + ["0"] * 3, "architecture": None, "real_source": "x",
+                       "nsfw_flag": False, "format": "PNG"})
+    out = _cf_norm(df, SPEC["cf"]["cols"], "1")
+    assert (out.label == "fake").sum() == 7
+
+
+# =============================================================================== Part 1 leakage
+
+@pytest.mark.parametrize("gen,base,expect", [
+    ("Flux.2 Klein", "Flux.2 Klein 9B", "exact"), ("Flux.2 Klein", None, "overlap"),
+    ("Z Image Turbo", None, "exact"), ("black-forest-labs/FLUX.2-klein-9B", None, "overlap"),
+    ("SDXL 1.0", "SDXL 1.0", None)])
+def test_t3_generators_are_caught_under_other_spellings(gen, base, expect):
+    from aigi_ingest.planning import family_table, t3_match, norm_gen
+    t3 = {"flux.2-klein-9b", "z-image-turbo"}
+    kind, _ = t3_match([gen, base], {norm_gen(g) for g in t3})
+    assert kind == expect
+    t = family_table(pd.DataFrame({"source": ["openfake-civitai"], "gen": [gen], "n": [5], "gen_base": [base]}), t3)
+    assert (t.role.iloc[0] == "t3") == (expect is not None)
+    if expect == "overlap":
+        assert t.needs_review.iloc[0]
+
+
+def test_reviewed_table_keeps_odd_generator_names(tmp_path):
+    from aigi_ingest.planning import load_reviewed_table
+    p = tmp_path / "t.csv"
+    pd.DataFrame({"source": ["x", "x"], "gen": ["None", "1.5"], "family": "f", "base": ["", "sd1"],
+                  "vae": "", "role": "train", "reviewed": "True"}).to_csv(p, index=False)
+    t = load_reviewed_table(str(p))
+    assert t.gen.tolist() == ["None", "1.5"] and t.base.iloc[0] is None
+
+
+def test_stream_refuses_http_error_pages(tmp_path):
+    import http.server
+    import threading
+    import requests
+    from aigi_ingest.httpio import stream
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b"<html>unauthorized</html>")
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(IOError):
+            list(stream(f"http://127.0.0.1:{srv.server_port}/x", requests.Session(), retries=0))
+    finally:
+        srv.shutdown()
+
+
+def test_pipeline_deadline_is_session_wide():
+    from aigi_ingest import jobs
+    from aigi_ingest.config import Config
+    c = Config()
+    c.run.max_hours = 1.0
+    assert abs(jobs.session_deadline(c) - (jobs._SESSION_T0 + 3600)) < 1e-6
+
+
+def test_scratch_requirement_from_config_and_waived_in_fixture_world():
+    from types import SimpleNamespace
+    from aigi_ingest.config import Config
+    from aigi_ingest.jobs import scratch_need
+    cfg = Config()
+    assert scratch_need(SimpleNamespace(fixture=False), cfg, "pairs") == cfg.run.scratch_gb_pairs == 20.0
+    assert scratch_need(SimpleNamespace(fixture=False), cfg, "eval") == cfg.run.scratch_gb_eval == 30.0
+    assert scratch_need(SimpleNamespace(fixture=True), cfg, "pairs") == 0.0
+
+
+def test_t3_local_eval_group_required_only_when_a_local_set_is_attached(tmp_path):
+    from types import SimpleNamespace
+    from aigi_ingest.jobs import expected_eval_groups
+    from aigi_ingest.spec import spec
+    S = spec()
+    env = SimpleNamespace(endpoints=SimpleNamespace(kaggle_input=str(tmp_path)))
+    assert expected_eval_groups(env, S) == ["t2", "t3-openfake", "t3-bench"]
+    (tmp_path / "datasets" / "someone" / "wildrf").mkdir(parents=True)     # newer mount layout
+    assert expected_eval_groups(env, S)[-1] == "t3-local"
+
+
+def test_auto_review_conservative_never_trains_a_flagged_generator(tmp_path):
+    from aigi_ingest.jobs import auto_review_conservative
+    from aigi_ingest.planning import load_reviewed_table
+    d = pd.DataFrame({"source": ["openfake"] * 4, "gen": ["sdxl", "Recraft V3", "odd-thing", "None"],
+                      "family": ["sd", "recraft", "", "x"], "base": ["sdxl", "None", "", ""],
+                      "vae": ["sdxl", "", "", ""], "role": ["train", "t3", "train", "train"],
+                      "needs_review": ["False", "True", "True", "False"], "reviewed": ["False"] * 4,
+                      "note": ["", "t3 overlap", "", ""]})
+    d.to_csv(tmp_path / "draft.csv", index=False)
+    excl = auto_review_conservative(str(tmp_path / "draft.csv"), str(tmp_path / "rev.csv"))
+    assert excl["gen"].tolist() == ["odd-thing"]
+    t = load_reviewed_table(str(tmp_path / "rev.csv"))                 # passes validation
+    roles = dict(zip(t["gen"], t["role"]))
+    assert roles == {"sdxl": "train", "Recraft V3": "t3", "odd-thing": "excluded", "None": "train"}

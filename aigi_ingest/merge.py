@@ -56,11 +56,14 @@ def global_dedup(train: pd.DataFrame, evals: pd.DataFrame, *, priority: list[str
     (pair) never match each other. Returns (kept_train, dropped[group_id, reason, match])."""
     idx = PHashIndex(max_dist)
     sha_owner: dict[str, str] = {}
+    def _ph(v):            # a missing phash (NaN/None) is matched by exact sha only, never crashes
+        return int(v, 16) if isinstance(v, str) and v else None
     for g, sub in evals.groupby("group_id", sort=True):
         for sha, ph in zip(sub["pixel_sha"], sub["phash"]):
             if sha not in sha_owner:
                 sha_owner[sha] = f"EVAL:{g}"
-                idx.add(int(ph, 16), f"EVAL:{g}")
+                if _ph(ph) is not None:
+                    idx.add(_ph(ph), f"EVAL:{g}")
     order = {s: i for i, s in enumerate(priority)}
     img = (train.drop_duplicates(["group_id", "pixel_sha"])
            [["group_id", "source", "item_key", "pixel_sha", "phash"]])
@@ -74,7 +77,7 @@ def global_dedup(train: pd.DataFrame, evals: pd.DataFrame, *, priority: list[str
             if o is not None and o != g:
                 bad = ("leak_eval_exact" if o.startswith("EVAL:") else "dup_exact", o)
                 break
-            hits = [(i, d) for i, d in idx.query(int(ph, 16)) if i != g]
+            hits = [(i, d) for i, d in idx.query(_ph(ph)) if i != g] if _ph(ph) is not None else []
             if hits:
                 o, d = hits[0]
                 bad = ("leak_eval_near" if str(o).startswith("EVAL:") else "dup_near", f"{o}:{d}")
@@ -86,7 +89,8 @@ def global_dedup(train: pd.DataFrame, evals: pd.DataFrame, *, priority: list[str
         for sha, ph in zip(sub["pixel_sha"], sub["phash"]):
             if sha not in sha_owner:
                 sha_owner[sha] = g
-                idx.add(int(ph, 16), g)
+                if _ph(ph) is not None:
+                    idx.add(_ph(ph), g)
     return train[train["group_id"].isin(kept_groups)], pd.DataFrame(drops, columns=["group_id", "reason", "match"])
 
 
@@ -224,26 +228,20 @@ def _jpeg_history(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame({"has_jpeg": q.notna(), "qf": q, "sub": sub}, index=df.index)
 
 
-def run_probes(train: pd.DataFrame, *, per_block: int = 6000, seed: int = 0,
-               dda_p: float = 1.0) -> list[Gate]:
-    """D3 (compression history, blocking) and D4 (scaling, blocking) compare what was DONE to
-    each class, which is exact and not confounded with genuine generator traces. D3b/D4b/D5
-    are pixel-level linear probes: diagnostic only, because genuine fingerprints (e.g. a
-    latent decoder's 8-px upsampling grid, generator smoothness) also move them."""
+def history_gates(main: pd.DataFrame, dda_p: float = 1.0) -> list[Gate]:
+    """D3 + D4 (blocking): what was DONE to each class, per block, from manifest metadata only.
+    `main` = non-control crop rows. A block holding one class only FAILS (never a silent pass)."""
     gates: list[Gate] = []
-    rng = np.random.default_rng(seed)
-    crops = train[train["sample"].str.contains(r"\.c\d+(?:\.(?:real|fake))?\.webp$", regex=True)]
-    if crops.empty:
-        return [Gate("D3-D5", False, True, {"error": "no crops to probe"})]
-    is_ctl_all = crops["control"].astype(str).isin(["True", "true", "1"])
-    main = crops[~is_ctl_all]
-
     # ---- D3: compression history (single crops in blocks B/C; pairs use paired QF by design)
     hist = _jpeg_history(main)
     d3, ok3 = {}, True
     for b in sorted(main["block"].unique()):
         sel = main["block"] == b
         r, f = hist[sel & (main["label"] == "real")], hist[sel & (main["label"] == "fake")]
+        if (len(r) == 0) != (len(f) == 0):          # a block with one class only cannot be compared:
+            d3[b] = {"error": f"one class missing (real {len(r)}, fake {len(f)})", "ok": False}
+            ok3 = False                              # never a silent pass
+            continue
         if len(r) < 20 or len(f) < 20:
             continue
         share = (float(r.has_jpeg.mean()), float(f.has_jpeg.mean()))
@@ -266,6 +264,10 @@ def run_probes(train: pd.DataFrame, *, per_block: int = 6000, seed: int = 0,
     for b in sorted(main["block"].unique()):
         sel = main["block"] == b
         r, f = sf[sel & (main["label"] == "real")], sf[sel & (main["label"] == "fake")]
+        if (len(r) == 0) != (len(f) == 0):
+            d4[b] = {"error": f"one class missing (real {len(r)}, fake {len(f)})"}
+            ok4 = False
+            continue
         if len(r) < 20 or len(f) < 20:
             continue
         diff = abs(float((r < 0.999).mean()) - float((f < 0.999).mean()))
@@ -276,6 +278,25 @@ def run_probes(train: pd.DataFrame, *, per_block: int = 6000, seed: int = 0,
     gates.append(Gate("D4 scaling applied", ok4, True,
                       {"blocks": d4, "rule": "downscaled-share difference <= 0.25 (warning above 0.10)",
                        "warning": warn4}))
+
+    return gates
+
+
+def run_probes(train: pd.DataFrame, *, per_block: int = 6000, seed: int = 0,
+               dda_p: float = 1.0) -> list[Gate]:
+    """D3 (compression history, blocking) and D4 (scaling, blocking) compare what was DONE to
+    each class, which is exact and not confounded with genuine generator traces. D3b/D4b/D5
+    are pixel-level linear probes: diagnostic only, because genuine fingerprints (e.g. a
+    latent decoder's 8-px upsampling grid, generator smoothness) also move them."""
+    gates: list[Gate] = []
+    rng = np.random.default_rng(seed)
+    crops = train[train["sample"].str.contains(r"\.c\d+(?:\.(?:real|fake))?\.webp$", regex=True)]
+    if crops.empty:
+        return [Gate("D3-D5", False, True, {"error": "no crops to probe"})]
+    is_ctl_all = crops["control"].astype(str).isin(["True", "true", "1"])
+    main = crops[~is_ctl_all]
+
+    gates.extend(history_gates(main, dda_p))
 
     # ---- pixel probes (diagnostic)
     sample_rows = []
@@ -335,13 +356,15 @@ def contact_sheet(rows: pd.DataFrame, path: str, n: int = 100, thumb: int = 96, 
 def verify_integrity(rows: pd.DataFrame, sample_frac: float = 1.0, seed: int = 0) -> Gate:
     missing_cols = [c for c in REQUIRED if c not in rows.columns]
     nulls = {c: int(rows[c].isna().sum()) for c in REQUIRED if c in rows.columns and rows[c].isna().any()}
+    dup = rows["sample"][rows["sample"].duplicated()].unique().tolist() if "sample" in rows else []
     chk = rows if sample_frac >= 1 else rows.sample(frac=sample_frac, random_state=seed)
-    data = read_samples(chk)
+    data = read_samples(chk) if len(chk) else {}
     bad = [s for s, h in zip(chk["sample"], chk["out_sha"])
            if s not in data or hashlib.sha256(data[s]).hexdigest() != h]
-    ok = not missing_cols and not nulls and not bad
+    ok = not missing_cols and not nulls and not bad and not dup
     return Gate("D11 manifest integrity", ok, True,
-                {"missing_cols": missing_cols, "nulls": nulls, "checked": int(len(chk)),
+                {"missing_cols": missing_cols, "nulls": nulls, "duplicate_samples": dup[:20],
+                 "n_duplicate_samples": len(dup), "checked": int(len(chk)),
                  "bad": bad[:20], "n_bad": len(bad)})
 
 

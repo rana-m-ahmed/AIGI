@@ -2,7 +2,11 @@
 
 Secrets (every notebook): `GITHUB_TOKEN` (read-only Contents on this repo), `HF_TOKEN`,
 `KAGGLE_USERNAME`, `KAGGLE_KEY`. Settings: Accelerator None, Internet On. Run with
-*Save Version → Save & Run All (Commit)*. First cell: set `REPO`, pin `COMMIT` to a SHA.
+*Save Version → Save & Run All (Commit)*. Build the notebooks pinned to one SHA before uploading:
+`AIGI_COMMIT=$(git rev-parse HEAD) python notebooks/build_notebooks.py` (the committed notebooks
+point at `main` and print a loud warning: never run a real pipeline from them). Every notebook of a
+run must carry the same SHA. Set `AIGI_SESSION_T0` only for testing; by default each notebook's
+deadline counts from when `aigi_ingest.jobs` is first imported (the setup cell), so a late re-run inside one session cannot overrun the 12 h limit.
 
 | Step | Notebook | Attach | Produces | Est. time |
 |---|---|---|---|---|
@@ -12,6 +16,29 @@ Secrets (every notebook): `GITHUB_TOKEN` (read-only Contents on this repo), `HF_
 | 4 | NB-1, NB-2, NB-3 (parallel) | aigi-plan-v1 (+ NB-3: tiny-genimage, wikiart) | aigi-src-openfake / -cf / -reals | 1.5–3 h |
 | 5 | NB-4, NB-5 (parallel) | aigi-plan-v1 (+ NB-4: coco; NB-5: chameleon…) | aigi-src-pairs, aigi-eval-v1-{t2,t3-openfake,t3-bench,t3-local} | 1–3 h |
 | 6 | NB-6 | plan + 4 src + all eval datasets | REPORT.md, contact sheets → set HUMAN_OK → aigi-manifest-v1 | ~2 h |
+
+## Overnight chain (unattended, one account)
+
+`python tools/kaggle_chain.py --user <kaggle user> --key-var KAGGLE_KEY` (needs `HF_TOKEN` and the
+token variable in `.env`, a clean committed tree, and the local CLI: `pip install kaggle==2.2.5`).
+It uploads two private datasets — `aigi-code` (wheel + stage notebooks pinned to HEAD) and
+`aigi-creds` (Kaggle token + HF token; Kaggle unlinks notebook Secrets on API pushes, so secrets
+cannot be attached) — and pushes `aigi-nb0-plan`. From then on Kaggle runs itself:
+
+| Stage kernel | Pushed by | Pushes |
+|---|---|---|
+| `aigi-nb0-plan` (phase A → conservative auto-review → phase B) | launcher | nb1, nb2, nb3 |
+| `aigi-nb1-openfake` | nb0 | nb4 |
+| `aigi-nb2-cf` | nb0 | nb5 |
+| `aigi-nb3-reals`, `aigi-nb4-pairs`, `aigi-nb5-eval` | nb0 / nb1 / nb2 | — |
+| `aigi-nb6-merge` | whichever of nb1..nb5 finds all outputs ready (once) | — |
+
+In the morning: open `https://www.kaggle.com/<user>/code`. Each stage writes `chain_state.json`
+and its log. Check `family_table_REVIEWED.csv` in `aigi-plan-v1` (rows the auto-review **excluded**),
+`REPORT.md` and the contact sheets in `aigi-manifest-v1` (D10). A stage that stops incomplete
+re-pushes itself with its committed output as `<slug>-partial` (≤ 3 runs); after that the chain stops
+and the stage's log says why. Re-running a single stage: push its notebook again from
+`aigi-code` (or re-run the kernel in the UI). Delete `aigi-creds` when Part 1 is done.
 
 ## Recovery
 
@@ -27,6 +54,9 @@ Secrets (every notebook): `GITHUB_TOKEN` (read-only Contents on this repo), `HF_
 | D3/D4 FAIL | format/scale mismatch | inspect REPORT block details; check real-format survey in plan.json |
 | D7 FAIL | leakage | fix family table roles; re-run NB-0 phase B and affected sources |
 | install fails | token/commit | tick GITHUB_TOKEN for the notebook; verify COMMIT exists |
+| RuntimeError "batch … not finished after …s" | a source stalled > `batch_timeout_s` (30 min) | re-run: it resumes; if repeatable, check the source URL |
+| RuntimeError "fetch failures … above 50%" | > 50 % fetch failures after 200 items (source down / token) | check token/URL, re-run (resumes) |
+| D7 FAIL "missing_eval" | an eval set was not attached/downloaded | attach every `aigi-eval-v1-*` dataset and re-run NB-6 |
 | "code differs from plan" warning | different COMMIT across notebooks | pin the same SHA everywhere |
 
 ## Parts 2–3 (GPU, after `aigi-manifest-v1` is published)
@@ -42,4 +72,7 @@ Secrets (every notebook): `GITHUB_TOKEN` (read-only Contents on this repo), `HF_
   needed). Continue in later sessions by attaching the previous version's output; set `NAME` the same.
 - Stop a run early: create `/kaggle/working/aigi-train-<NAME>/STOP` (it stops at the next flag sync
   with a checkpoint).
-- NB-9: model selection on T2 only. Set `REPORT_T3 = True` once for the final numbers.
+- NB-9: scores R-cal + T2 for every attached model and their ensemble and selects ONE on T2
+  (printed as "Selected on T2"). Set `REPORT_T3 = True` once for the final numbers: the look is
+  counted before T3 is scored (a crash still counts), T3 is scored for the selected candidate only,
+  and a fourth look is refused.

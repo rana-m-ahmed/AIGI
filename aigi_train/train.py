@@ -30,7 +30,8 @@ import torch.nn.functional as F
 
 from . import ckpt
 from .config import TrainConfig
-from .data import CropDataset, StepBatchSampler, attach_paths, h64, split_validation, training_rows, unit_table
+from .data import (CropDataset, StepBatchSampler, attach_paths, h64, split_validation, step_geometry, training_rows,
+                   unit_table)
 from .model import EMA, Detector, set_fp32_level
 
 EXIT_OOM, EXIT_HANG = 3, 4
@@ -108,7 +109,9 @@ def run(spec: dict) -> dict:
                                 timeout=datetime.timedelta(minutes=cfg.run.nccl_timeout_min))
     log = _log_fn(os.path.join(out, "train_log.jsonl"), rank)
     t0 = time.time()
-    deadline = t0 + cfg.run.max_hours * 3600
+    # the SESSION deadline is absolute (nb8_train): a relaunch after an OOM/hang at hour 6 must not get
+    # a fresh max_hours budget and run into Kaggle's hard 12 h kill without a final checkpoint
+    deadline = min(t0 + cfg.run.max_hours * 3600, float(spec.get("deadline_epoch") or float("inf")))
 
     # ---------------- data (rank 0 scans shard offsets first, the others read its cache)
     import pandas as pd
@@ -118,8 +121,9 @@ def run(spec: dict) -> dict:
         rows = attach_paths(training_rows(idx, cfg.data.blocks), spec.get("roots") or {}, cache, log=log)
     if distributed:
         dist.barrier()
-    if rank != 0:
-        rows = attach_paths(training_rows(idx, cfg.data.blocks), spec.get("roots") or {}, cache, log=lambda *_: None)
+    if rank != 0:          # read-only: only rank 0 writes (AGENTS rule 2)
+        rows = attach_paths(training_rows(idx, cfg.data.blocks), spec.get("roots") or {}, cache,
+                            log=lambda *_: None, write_cache=False)
     units, val_units = split_validation(unit_table(rows, cfg.data), cfg.data.val_frac, cfg.data.seed)
     val_rows = _val_rows(val_units, cfg.data.val_max, cfg.data.seed)
 
@@ -131,11 +135,13 @@ def run(spec: dict) -> dict:
         mb = min(mb, ceil)
     if st and st.get("micro_batch"):        # a later session must not undo an OOM reduction or change
         mb = min(mb, int(st["micro_batch"]))  # the step geometry the run was started with
-    accum = max(1, math.ceil(cfg.optim.global_batch / (world * mb)))
-    per_step = world * mb * accum
+    mb, accum = step_geometry(cfg.optim.global_batch, world, mb, cfg.run.min_micro_batch)
+    per_step = world * mb * accum                       # == global_batch, whatever the micro-batch
     total = max(1, cfg.optim.total_images // per_step)
     warm = int(cfg.optim.warmup_frac * total)
     start = int(st["step"]) if st else 0
+    if st and st.get("per_step") and int(st["per_step"]) != per_step:     # older checkpoints: keep images seen
+        start = int(st.get("images_seen", start * int(st["per_step"]))) // per_step
     level = int(st.get("fp32_level", max(0, cfg.model.fp32_level))) if st else max(0, cfg.model.fp32_level)
     log({"event": "start", "rank_world": world, "micro_batch": mb, "accum": accum, "global_batch": per_step,
          "total_steps": total, "start_step": start, "fp32_level": level, "units": len(units),
@@ -147,11 +153,12 @@ def run(spec: dict) -> dict:
         return {"complete": True, "step": start}
 
     # ---------------- model
+    torch.manual_seed(cfg.data.seed)                    # identical LoRA/head init on every rank and run
     model = Detector(cfg.model).to(dev)
     set_fp32_level(model.backbone, level)
     if st:
         model.load_trainable(st["model"])
-    ema = EMA(model, cfg.optim.ema_decay)
+    ema = EMA(model, cfg.optim.ema_decay, cfg.optim.ema_warmup)
     if st and st.get("ema"):
         ema.load_state_dict(st["ema"], dev)
     groups = model.param_groups(cfg.optim.lr, cfg.optim.lr_head_mult, cfg.optim.weight_decay)
@@ -260,7 +267,12 @@ def run(spec: dict) -> dict:
                 if burst and level < 3:
                     level += 1
                     set_fp32_level(model.backbone, level)
+                    if use_cuda:     # the overflow burst halved the scale ~once per bad step: start over
+                        scaler.update(float(cfg.optim.scaler_init))
                     log({"event": "fp32_escalate", "step": step, "level": level})
+                if use_cuda and scaler.get_scale() < cfg.optim.scaler_floor:
+                    log({"event": "scale_floor", "step": step, "scale": scaler.get_scale()}, force=True)
+                    scaler.update(float(cfg.optim.scaler_floor))
                 if (due or stop) and rank == 0 and step < total:     # the final save is _finish's
                     _save(out, step, model, ema, opt, scaler, cfg, level, mb, accum, use_cuda, log)
                     last_ck = time.time()
@@ -270,10 +282,12 @@ def run(spec: dict) -> dict:
             ev = cfg.run.eval_every_images
             if len(val_rows) and ev and (step * per_step // ev > (step - 1) * per_step // ev or step == total):
                 validate(model, ema, vds, val_rows, rank=rank, world=world, dev=dev, mb=mb, use_cuda=use_cuda,
-                         distributed=distributed, step=step, log=log)
+                         distributed=distributed, step=step, log=log, blocks=rows["block"].to_numpy())
                 hb.beat()
-    except torch.cuda.OutOfMemoryError as e:
-        new = max(1, mb // 2)
+    except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+        if not is_oom(e):
+            raise
+        new, _ = step_geometry(cfg.optim.global_batch, world, max(1, mb // 2), cfg.run.min_micro_batch)
         ckpt.write_ceiling(out, rank, new)
         log({"event": "oom", "rank": rank, "step": step, "micro_batch": mb, "next_micro_batch": new,
              "err": str(e)[:200]}, force=True)
@@ -285,6 +299,16 @@ def run(spec: dict) -> dict:
     _finish(cfg, out, model, ema, rank, distributed, log, done=done, step=step, total=total,
             extra=(opt, scaler, level, mb, accum, use_cuda))
     return {"complete": done, "step": step, "total": total, "fp32_level": level, "nonfinite": nonfinite}
+
+
+def is_oom(e: BaseException) -> bool:
+    """CUDA OOM in all its spellings: OutOfMemoryError, but also RuntimeErrors raised from cuBLAS /
+    cuDNN / NCCL workspace allocation, which would otherwise relaunch at the same micro-batch forever."""
+    if isinstance(e, torch.cuda.OutOfMemoryError):
+        return True
+    m = str(e).lower()
+    return any(k in m for k in ("out of memory", "cublas_status_alloc_failed", "cudnn_status_alloc_failed",
+                                "cuda error: out of memory"))
 
 
 def _val_rows(val_units, n_max: int, seed: int) -> np.ndarray:
@@ -301,7 +325,8 @@ def _val_rows(val_units, n_max: int, seed: int) -> np.ndarray:
 
 
 @torch.no_grad()
-def validate(model, ema, vds, val_rows, *, rank, world, dev, mb, use_cuda, distributed, step, log) -> dict | None:
+def validate(model, ema, vds, val_rows, *, rank, world, dev, mb, use_cuda, distributed, step, log,
+             blocks=None) -> dict | None:
     """Score held-out crops with the EMA weights (what is shipped), each rank a slice, gathered on
     every rank. Every rank must call this at the same step (it contains a collective)."""
     params = {n: p for n, p in model.named_parameters() if n in ema.shadow}
@@ -340,14 +365,24 @@ def validate(model, ema, vds, val_rows, *, rank, world, dev, mb, use_cuda, distr
     pv = [d[1] > d[0] for d in pairs.values() if len(d) == 2]
     if pv:
         rep["pair_acc"] = float(np.mean(pv))      # fake member scored above its own real
+    if blocks is not None:                        # per block: a shortcut in one source shows up here first
+        from sklearn.metrics import roc_auc_score
+        rows_i = np.array([r[0] for r in res])
+        bl = np.asarray(blocks)[rows_i]
+        for b in sorted(set(bl)):
+            m = bl == b
+            if len(np.unique(y[m])) == 2:
+                rep[f"auc_{b}"] = float(roc_auc_score(y[m], s[m]))
     log(rep)
     return rep
 
 
 def _save(out, step, model, ema, opt, scaler, cfg, level, mb, accum, use_cuda, log) -> None:
+    per_step = mb * accum * (dist.get_world_size() if dist.is_initialized() else 1)
     p = ckpt.save(out, step, {"model": model.trainable_state(), "ema": ema.state_dict(),
                               "opt": opt.state_dict(), "scaler": scaler.state_dict() if use_cuda else None,
-                              "fp32_level": level, "micro_batch": mb, "accum": accum, "cfg": cfg.to_json()})
+                              "fp32_level": level, "micro_batch": mb, "accum": accum, "cfg": cfg.to_json(),
+                              "per_step": per_step, "images_seen": step * per_step})
     log({"event": "checkpoint", "step": step, "path": p})
 
 
@@ -357,12 +392,18 @@ def _finish(cfg, out, model, ema, rank, distributed, log, *, done, step, total, 
         _save(out, step, model, ema, opt, scaler, cfg, level, mb, accum, use_cuda, log)
         if done:
             for tag, sd in (("final_ema", ema.as_trainable_state()), ("final_raw", model.trainable_state())):
-                torch.save({"model": sd, "cfg": cfg.to_json(), "fp32_level": level, "step": step},
-                           os.path.join(out, f"{tag}.pt.tmp"))
-                os.replace(os.path.join(out, f"{tag}.pt.tmp"), os.path.join(out, f"{tag}.pt"))
+                tmp = os.path.join(out, f"{tag}.pt.tmp")
+                torch.save({"model": sd, "cfg": cfg.to_json(), "fp32_level": level, "step": step}, tmp)
+                with open(tmp, "ab") as f:      # writable: fsync needs it on Windows
+                    os.fsync(f.fileno())
+                os.replace(tmp, os.path.join(out, f"{tag}.pt"))
     if rank == 0:
-        with open(os.path.join(out, "STATUS.json"), "w") as f:
+        tmp = os.path.join(out, "STATUS.json.tmp")
+        with open(tmp, "w") as f:
             json.dump({"complete": bool(done), "step": int(step), "total": int(total), "t": time.time()}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, os.path.join(out, "STATUS.json"))
         log({"event": "finish", "complete": bool(done), "step": step})
     if distributed and dist.is_initialized():
         dist.barrier()
