@@ -162,3 +162,38 @@ def test_chain_notebooks_call_advance_with_their_own_stage(tmp_path):
         assert "aigi-creds" in src and "aigi-code" in src
     nb0 = "\n".join(c.source for c in nbformat.read(str(tmp_path / "nb0_plan.ipynb"), 4).cells)
     assert "auto_review_conservative" in nb0 and "auto_approve" not in nb0.split("SETUP")[-1].split("plan_dir")[-1]
+
+
+def test_attempt_counter_reads_only_partial_and_attempt_datasets(tmp_path, monkeypatch):
+    monkeypatch.setattr(envmod, "KAGGLE_INPUT", str(tmp_path))
+    stray = tmp_path / "datasets" / "someone" / "wikiart" / "x"
+    stray.mkdir(parents=True)
+    (stray / "chain_state.json").write_text(json.dumps({"stage": "nb0_plan", "attempt": 2}))
+    assert chain.attempt_no("nb0_plan") == 1                                 # stray file ignored
+    att = tmp_path / "datasets" / "alice" / "aigi-nb0-plan-attempt"
+    att.mkdir(parents=True)
+    (att / "chain_state.json").write_text(json.dumps({"stage": "nb0_plan", "attempt": 1}))
+    assert chain.attempt_no("nb0_plan") == 2
+
+
+def test_wait_reachable_polls_until_up_or_gives_up(monkeypatch):
+    import requests
+    clock = [0.0]
+    monkeypatch.setattr(chain, "_clock", lambda: clock[0])
+    monkeypatch.setattr(chain, "_sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    calls = []
+
+    class Resp:
+        status_code = 200
+
+    def get(u, timeout, stream):
+        calls.append(clock[0])
+        if clock[0] < 3600:
+            raise requests.ConnectionError("down")
+        return Resp()
+
+    monkeypatch.setattr(requests, "get", get)
+    assert chain.wait_reachable(["http://x"], hours=9, poll_s=1800, log=lambda *a: None) is True
+    assert calls == [0.0, 1800.0, 3600.0]
+    clock[0] = -10 ** 6                                                      # down for the whole window
+    assert chain.wait_reachable(["http://x"], hours=1, poll_s=1800, log=lambda *a: None) is False

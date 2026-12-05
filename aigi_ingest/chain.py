@@ -166,17 +166,44 @@ def push(stage: str, *, extra_datasets: tuple = (), log=print, patience_s: float
 
 # ------------------------------------------------------------------ stage bookkeeping
 
-def attempt_no(stage: str) -> int:
-    """1 + the attempt recorded in an attached `<output>-partial` dataset of this stage."""
-    n = 0
-    for p in glob.glob(os.path.join(envmod.KAGGLE_INPUT, "**", "chain_state.json"), recursive=True):
-        try:
-            s = json.load(open(p))
-        except Exception:  # noqa: BLE001
-            continue
-        if s.get("stage") == stage:
-            n = max(n, int(s.get("attempt", 0)))
+def attempt_no(stage: str, log=None) -> int:
+    """1 + the attempt recorded in an attached `<slug>-partial` / `<kernel>-attempt` dataset of this
+    stage. Only those datasets are read: a recursive scan of every input found a stray
+    chain_state.json on Kaggle and made a first run count as attempt 3."""
+    root, n = envmod.KAGGLE_INPUT, 0
+    for base in (root, os.path.join(root, "*"), os.path.join(root, "datasets", "*")):
+        for suf in ("-partial", "-attempt"):
+            for p in glob.glob(os.path.join(base, f"*{suf}", "chain_state.json")):
+                try:
+                    s = json.load(open(p))
+                except Exception:  # noqa: BLE001
+                    continue
+                if s.get("stage") == stage:
+                    n = max(n, int(s.get("attempt", 0)))
+                    if log:
+                        log(f"[chain] previous attempt {s.get('attempt')} recorded in {p}")
     return n + 1
+
+
+def wait_reachable(urls: list[str], *, hours: float, poll_s: float, log=print) -> bool:
+    """Probe every URL until all answer (any HTTP status < 500) or `hours` pass."""
+    import requests
+    t0 = _clock()
+    while True:
+        down = []
+        for u in urls:
+            try:
+                if requests.get(u, timeout=30, stream=True).status_code >= 500:
+                    down.append(u)
+            except Exception:  # noqa: BLE001
+                down.append(u)
+        if not down:
+            return True
+        if _clock() - t0 + poll_s > hours * 3600:
+            log(f"[chain] still unreachable after {(_clock() - t0) / 3600:.1f} h: {down}")
+            return False
+        log(f"[chain] unreachable: {down}; next probe in {poll_s / 60:.0f} min")
+        _sleep(poll_s)
 
 
 def _partial_dirs(stage: str) -> list[tuple[str, str]]:
@@ -197,7 +224,7 @@ def advance(stage: str, res: dict, *, log=print) -> dict:
     this stage again with it attached, up to MAX_ATTEMPTS runs."""
     ensure_cli(log=log)
     user = owner()
-    attempt = attempt_no(stage)
+    attempt = attempt_no(stage, log=log)
     complete = bool(res.get("complete"))
     state = {"stage": stage, "attempt": attempt, "complete": complete, "t": _clock(),
              "error": res.get("error")}

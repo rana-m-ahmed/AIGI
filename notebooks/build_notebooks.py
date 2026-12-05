@@ -355,8 +355,15 @@ GPU_NBS = {
 # build artefacts tied to one commit (written into the aigi-code dataset), not committed notebooks.
 
 CHAIN_NB0 = '''from aigi_ingest import chain
+from aigi_ingest.config import Config
 plan_dir = "/kaggle/working/aigi-plan-v1"
+_rc = Config().run
 try:
+    # every NB-0 source must answer before planning (B-Free's server goes down for hours at a time);
+    # still down after chain_source_wait_h: this session ends incomplete and the chain re-pushes NB-0
+    if not chain.wait_reachable([aenv.Endpoints().bfree_index], hours=_rc.chain_source_wait_h,
+                                poll_s=_rc.chain_poll_s, log=LOG):
+        raise RuntimeError("B-Free server unreachable: planning postponed to the next session")
     res = jobs.nb0_plan(plan_dir, reviewed_table=None, publish=False, log=LOG)          # phase A
     if res["status"] == "needs_review":
         rev = os.path.join(plan_dir, "family_table_REVIEWED.csv")

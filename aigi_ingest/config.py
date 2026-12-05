@@ -83,6 +83,8 @@ class RunCfg:
     batch_timeout_s: float = 1800.0   # oldest in-flight batch not done after this: a worker hung -> stop
     scratch_gb_pairs: float = 20.0    # NB-4: DDA split-zip spool + B-Free members (0 in the fixture world)
     scratch_gb_eval: float = 30.0     # NB-5: largest eval group before it is published (0 in the fixture world)
+    chain_source_wait_h: float = 9.0  # overnight chain: NB-0 waits this long per session for an unreachable source
+    chain_poll_s: float = 1800.0      # ... probing it every 30 min (then re-pushes itself, <= chain.MAX_ATTEMPTS)
                                       # (the run resumes from the last committed shard)
 
 

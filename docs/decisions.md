@@ -102,3 +102,5 @@
 | v2.3 | NB-4 scratch minimum (20 GB) hard-coded in jobs.py and not waived in the fixture world (NB-5 was) | `RunCfg.scratch_gb_pairs/eval`, `jobs.scratch_need` |
 | v2.3 | `publish_dataset` required `KAGGLE_KEY` (new-style tokens use `KAGGLE_API_TOKEN`) and called the image's CLI | `env.kaggle_run` (isolated CLI 2.2.5, token-aware), `env.redact` on every logged CLI output |
 | v2.3 | Windows torchrun: PyTorch built without libuv → c10d store failed (local tests only) | `USE_LIBUV=0` on Windows |
+| v2.3 | Chain attempt counter scanned every input recursively; on Kaggle a stray `chain_state.json` made the first NB-0 run count as attempt 3 (no retry) | read only attached `*-partial` / `*-attempt` datasets; log the file used |
+| v2.3 | B-Free server down (grip.unina.it times out) → NB-0 preflight fails and the overnight chain dies | chain NB-0 waits for it (`chain_source_wait_h`, probe every `chain_poll_s`), then re-pushes itself (≤ 3 sessions) |
