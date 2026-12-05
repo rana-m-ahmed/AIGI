@@ -11,10 +11,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SETUP = r'''# ---- SETUP (identical in every notebook) -----------------------------------------------
 # Kaggle settings for this notebook: Accelerator = __ACCEL__, Internet = ON, Persistence = files.
 # Secrets (Add-ons > Secrets, tick each for this notebook):
-#   GITHUB_TOKEN     fine-grained, read-only "Contents" on the private aigi-ingest repo
+#   GITHUB_TOKEN     fine-grained, read-only "Contents" on the private rana-m-ahmed/AIGI repo
 #   HF_TOKEN         Hugging Face read token (DINOv3/AIGI-Now terms accepted on the website)
 #   KAGGLE_USERNAME, KAGGLE_KEY   from kaggle.json, used to publish private output datasets
-REPO = "YOUR_GITHUB_USER/aigi-ingest"   # <- your private repo
+REPO = "rana-m-ahmed/AIGI"              # private repo (fine-grained read-only token in GITHUB_TOKEN)
 COMMIT = "main"                         # <- pin a commit SHA for reproducible runs
 HF_WHEEL_REPO = ""                      # optional fallback: "user/aigi-ingest" model repo holding the wheel
 

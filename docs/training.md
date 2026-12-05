@@ -55,15 +55,20 @@ aigi-manifest-v1 (train_index, train_manifest, eval_index) + aigi-src-* shards
    are reflect-padded. Conditions (`cond`) come from the bytes, never from labels.
 5. **Thresholds from R-cal reals only.** T2 selects; T3 is reported at most three times (`t3_looks.json`).
 6. **Same decision on every rank.** Stop, fp32 escalation and checkpoint timing are decided from an
-   `all_reduce(MAX)` of flags; only rank 0 writes checkpoints.
+   `all_reduce(MAX)` of flags; only rank 0 writes checkpoints. Validation is triggered by the step
+   number alone (identical on every rank) because it contains an `all_gather`.
+7. **Class balance.** Within a block, single crops carry ½ real and ½ fake mass (`class_balance`);
+   pairs are balanced by construction. Family temperature applies inside each class.
+8. **Held-out validation groups are never sampled.** `split_validation` removes whole groups (every
+   crop, both pair members) by hash; the same split on every rank and session.
 
 ## Failure handling
 
 | Failure | Detection | Recovery |
 |---|---|---|
-| fp16 overflow | audit (pre-flight); non-finite grad norm at run time | audit picks level; a burst escalates the level on all ranks |
+| fp16 overflow | audit (pre-flight); non-finite LOSS at run time | audit picks level; a burst of non-finite losses escalates the level on all ranks (overflowed gradients alone are left to GradScaler and only logged) |
 | CUDA OOM | `torch.cuda.OutOfMemoryError` on any rank | that rank writes `oom_ceiling.rank*.json` (half micro-batch) and exits 3; `launch` relaunches a fresh torchrun; resume with more accumulation |
-| Hang / NCCL stall | heartbeat thread (15 min), NCCL timeout (10 min) | exit 4 / error → fresh relaunch |
+| Hang / NCCL stall | heartbeat thread (15 min), NCCL timeout (10 min) | exit 4 / error → fresh relaunch; the shard offset cache is built before torchrun so no rank waits on a scan |
 | Session end | `max_hours` deadline or `STOP` file | clean stop + checkpoint; re-run the notebook with its output attached |
 | Torn checkpoint | `torch.load` fails | `ckpt.latest` falls back to the previous one |
 
@@ -73,7 +78,7 @@ on some hosts (gloo `connectFullMesh` refused after a worker died), a fresh grou
 ## Commands
 
 ```bash
-pytest -q tests/test_train.py -m "not slow"                  # 20 unit tests, ~30 s
+pytest -q tests/test_train.py tests/test_v22.py -m "not slow"   # ~50 unit tests, ~15 s
 AIGI_TEST_FX=/tmp/fx pytest -q tests/test_train.py -m slow   # CPU/gloo 2-rank e2e incl. OOM + NaN faults
 python tests/run_e2e.py /tmp/fx                              # builds the fixture world used above
 ```

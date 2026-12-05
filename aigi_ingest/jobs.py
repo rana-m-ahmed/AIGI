@@ -107,19 +107,24 @@ def _of_norm(df: pd.DataFrame, cols: dict, source: str) -> pd.DataFrame:
     return out
 
 
-def _cf_norm(df: pd.DataFrame, cols: dict) -> pd.DataFrame:
-    lab = df[cols["label"]].astype(str)
-    has_real_src = df[cols["real_src"]].notna() & (df[cols["real_src"]].astype(str).str.len() > 0) \
-        & (df[cols["real_src"]].astype(str).str.lower() != "none")
-    real_vals = lab[has_real_src].value_counts()
-    if real_vals.empty:
-        raise ValueError("Community Forensics: cannot infer the real label (no real_source values)")
-    real_val = real_vals.index[0]
-    if (lab[has_real_src] != real_val).mean() > 0.01:
-        raise ValueError("Community Forensics: real_source does not line up with one label value")
+def _cf_norm(df: pd.DataFrame, cols: dict, fake_label: str = "1") -> pd.DataFrame:
+    """Community Forensics label: the dataset card defines label 1 = fake, 0 = real. Fake rows also
+    carry real_source (the real set their prompts came from), so real_source cannot identify reals.
+    Cross-checked against architecture == "real" when that column exists."""
+    lab = df[cols["label"]].astype(str).str.strip().str.lower()
+    vals = set(lab.unique())
+    if not vals <= {"0", "1", "real", "fake"}:
+        raise ValueError(f"Community Forensics: unexpected label values {sorted(vals)[:10]}")
+    is_fake = lab.isin([str(fake_label).lower(), "fake"])
+    if cols.get("arch") in df:
+        arch_real = df[cols["arch"]].astype(str).str.strip().str.lower().eq("real")
+        disagree = float((arch_real == is_fake).mean())
+        if disagree > 0.01:
+            raise ValueError(f"Community Forensics: label and architecture=='real' disagree on {disagree:.1%} "
+                             "of rows; check SPEC['cf']['fake_label']")
     out = pd.DataFrame({"path": df["path"], "rg": df["rg"], "row": df["row"], "rg_bytes": df["rg_bytes"],
                         "gen": df[cols["gen"]].astype(str),
-                        "label": np.where(lab == real_val, "real", "fake"),
+                        "label": np.where(is_fake, "fake", "real"),
                         "arch": df[cols["arch"]].astype(str) if cols.get("arch") in df else "",
                         "real_src": df[cols["real_src"]].astype(str),
                         "nsfw": df[cols["nsfw"]].astype(str).str.lower().isin(["true", "1", "yes"])
@@ -127,6 +132,23 @@ def _cf_norm(df: pd.DataFrame, cols: dict) -> pd.DataFrame:
                         "fmt": df[cols["fmt"]].astype(str) if cols.get("fmt") in df else ""})
     out["source"] = "cf"
     return out
+
+
+def _civitai_index(fs, files: list[str], of: dict, okw: dict, log: Log) -> pd.DataFrame:
+    """OpenFake supplement/civitai: its own schema. The generator column is the first of
+    SPEC civitai_gen_cols present; every row is a fake when no label column exists."""
+    import pyarrow.parquet as pq
+    with fs.open(files[0], "rb", **okw) as f:
+        names = pq.ParquetFile(f).schema_arrow.names
+    gen = next((c for c in of["civitai_gen_cols"] if c in names), None)
+    if gen is None:
+        raise KeyError(f"no generator column {of['civitai_gen_cols']} in {names}")
+    cols = {**of["cols"], "gen": gen}
+    want = [cols[k] for k in ("gen", "label", "sha", "prompt", "date")]
+    df = planning.index_files(fs, files, want, open_kw=okw, log=log,
+                              optional=[cols[k] for k in ("label", "sha", "prompt", "date")])
+    df[cols["label"]] = df[cols["label"]].fillna("fake")
+    return _of_norm(df, cols, "openfake-civitai")
 
 
 def _clean_obj(df: pd.DataFrame) -> pd.DataFrame:
@@ -248,6 +270,7 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     log("== indexing metadata (no images are downloaded)")
     of_cols = of["cols"]
     meta_of = [of_cols[k] for k in ("gen", "label", "sha", "prompt", "date")]
+    of_opt = [of_cols[k] for k in ("sha", "prompt", "date")]        # provenance extras: never fatal
     tr_files = sorted(fs.glob(env.hf_path(of["repo"], of["train_glob"])))
     te_files = sorted(fs.glob(env.hf_path(of["repo"], of["test_glob"])))
     cv_files = sorted(fs.glob(env.hf_path(of["repo"], of["civitai_glob"])))
@@ -258,17 +281,26 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     if not (tr_files and te_files and cf_files):
         raise RuntimeError("expected parquet files not found: check the globs in SPEC against the repos")
     of_tr = cached("idx_openfake_train", lambda: _of_norm(planning.index_files(
-        fs, planning.sample_files(tr_files, of["train_index_frac"], seed), meta_of, open_kw=okw, log=log), of_cols, "openfake"))
+        fs, planning.sample_files(tr_files, of["train_index_frac"], seed), meta_of, open_kw=okw, log=log,
+        optional=of_opt), of_cols, "openfake"))
     of_te = cached("idx_openfake_test", lambda: _of_norm(planning.index_files(
-        fs, te_files, meta_of, open_kw=okw, log=log), of_cols, "openfake-test"))
-    of_cv = cached("idx_openfake_civitai", lambda: _of_norm(planning.index_files(
-        fs, planning.sample_files(cv_files, of["civitai_index_frac"], seed), meta_of, open_kw=okw, log=log),
-        of_cols, "openfake-civitai")) if cv_files else pd.DataFrame(columns=of_tr.columns)
+        fs, te_files, meta_of, open_kw=okw, log=log, optional=of_opt), of_cols, "openfake-test"))
+    of_cv = pd.DataFrame(columns=of_tr.columns)
+    if cv_files:
+        try:
+            of_cv = cached("idx_openfake_civitai", lambda: _civitai_index(
+                fs, planning.sample_files(cv_files, of["civitai_index_frac"], seed), of, okw, log))
+        except Exception as e:  # noqa: BLE001  (supplement schema is not the core schema)
+            log(f"  WARNING: Civitai supplement could not be indexed ({type(e).__name__}: {str(e)[:300]}); "
+                "its quota is set to 0")
+    if of_cv.empty:
+        S["openfake"]["quota"]["civitai-fake"] = 0
     of_rd = cached("idx_openfake_reddit", lambda: _of_norm(planning.index_files(
-        fs, rd_files, [c for c in meta_of if c != of_cols["prompt"]] + [of_cols["prompt"]], open_kw=okw, log=log),
+        fs, rd_files, meta_of, open_kw=okw, log=log, optional=of_opt),
         of_cols, "openfake-reddit")) if rd_files else pd.DataFrame(columns=of_tr.columns)
-    cf_idx = cached("idx_cf", lambda: _cf_norm(planning.index_files(
-        fs, cf_files, [v for k, v in cf["cols"].items() if k != "img"], open_kw=okw, log=log), cf["cols"]))
+    cf_idx = cached("idx_cf_v2", lambda: _cf_norm(planning.index_files(
+        fs, cf_files, [v for k, v in cf["cols"].items() if k != "img"], open_kw=okw, log=log,
+        optional=[cf["cols"][k] for k in ("arch", "subset", "nsfw", "fmt")]), cf["cols"], cf.get("fake_label", "1")))
     train_models = cached("openfake_train_models", lambda: pd.DataFrame(
         {"gen": sorted(map(str, planning.unique_values(fs, tr_files, of_cols["gen"], open_kw=okw)))}))
     train_set = set(train_models["gen"])
@@ -280,12 +312,24 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
         of_tr[of_tr.label != of["real_label"]].groupby("gen").size().rename("n").reset_index().assign(source="openfake"),
         of_te[of_te.label != of["real_label"]].groupby("gen").size().rename("n").reset_index().assign(source="openfake-test"),
         of_cv[of_cv.label != of["real_label"]].groupby("gen").size().rename("n").reset_index().assign(source="openfake-civitai"),
-        cf_idx[cf_idx.label == "fake"].groupby("gen").size().rename("n").reset_index().assign(source="cf"),
+        cf_idx[cf_idx.label == "fake"].groupby("gen").agg(n=("gen", "size"), arch=("arch", "first"))
+        .reset_index().assign(source="cf"),
     ], ignore_index=True)
     gi_root = _find_input(env, S["genimage"]["slug"], required=False)
+    gi_files = pd.DataFrame(columns=["file", "gen"])
     if gi_root:
-        gi_gens = sorted({p.split(os.sep)[len(gi_root.split(os.sep))] for p in _local_files(gi_root, "**/*")})
-        gens = pd.concat([gens, pd.DataFrame({"gen": gi_gens, "n": 0, "source": "genimage"})], ignore_index=True)
+        g = S["genimage"]
+        rels = [os.path.relpath(p, gi_root) for p in _local_files(gi_root, "**/*")]
+        rels = [r for r in rels if re.search(g["fake_dir_regex"], r.replace(os.sep, "/"), re.I)]
+        gi_files = pd.DataFrame({"file": rels, "gen": [planning.genimage_generator(r, g["aliases"]) for r in rels]})
+        unknown = gi_files[gi_files.gen.isna()]
+        if len(unknown):
+            log(f"  WARNING: {len(unknown)} GenImage fake files match no generator alias, e.g. "
+                f"{unknown.file.head(3).tolist()}; fix SPEC['genimage']['aliases']")
+        gi_files = gi_files.dropna(subset=["gen"])
+        log(f"  GenImage fakes per generator: {gi_files.gen.value_counts().to_dict()}")
+        gens = pd.concat([gens, gi_files.groupby("gen").size().rename("n").reset_index().assign(source="genimage")],
+                         ignore_index=True)
     draft = planning.family_table(gens, t3_gens | civ_test_only)
     draft_path = os.path.join(plan_dir, "family_table_DRAFT.csv")
     draft.to_csv(draft_path, index=False)
@@ -440,7 +484,9 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     plans["openfake_T3_fake"], plans["openfake_T3_real"], plans["openfake_T3_reddit"] = t3_fake, t3_real, t3_reddit
 
     cfq = cf["quota"]
-    cf_train = cf_fake_pool.assign(base=cf_fake_pool.arch.where(cf_fake_pool.arch != "", cf_fake_pool.base))
+    # base cap = the reviewed base model (sd1, sdxl, ...). NOT the architecture column: nearly all CF
+    # fakes are "LatDiff", which would cap the whole latent-diffusion pool at cap_base.
+    cf_train = cf_fake_pool
     need = _need(cfq["B-fake"], pr("cf-fake"), ov)
     plans["cf_B_fake"] = planning.plan_greedy(cf_train, need, cap_gen=cf["cap_gen"], cap_base=cf["cap_base"], seed=seed)
     vis = cf_real_pool.real_src.str.contains(cf["vision_rcal_regex"], case=False)
@@ -470,12 +516,10 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
             plans[f"wikiart_{k.replace('-', '_')}"] = dfp.drop(columns=["_h"], errors="ignore")
     else:
         log("  WARNING: WikiArt dataset not attached: art reals will be missing (attach it and re-run)")
-    if gi_root:
+    if len(gi_files):
         g = S["genimage"]
-        gfiles = [p for p in _local_files(gi_root, "**/*") if re.search(g["fake_dir_regex"], os.path.relpath(p, gi_root), re.I)]
-        gdf = pd.DataFrame({"file": [os.path.relpath(p, gi_root) for p in gfiles]})
-        gdf["gen"] = gdf.file.str.split("/").str[0]
-        gdf = gdf[gdf.gen.str.lower().isin([x.lower() for x in g["keep_generators"]])]
+        gdf = attach(gi_files[gi_files.gen.isin(g["keep_generators"])], "genimage")
+        gdf = gdf[gdf.role == "train"]
         gdf = gdf.assign(path=gdf.gen, rg=0, row=range(len(gdf)), rg_bytes=0)
         plans["genimage_B_fake"] = _greedy(gdf, _need(g["quota"]["B-fake"], 0.9, ov),
                                            max(1, _need(g["quota"]["B-fake"], 0.9, ov) // max(1, gdf.gen.nunique()) + 1), None, seed)
@@ -872,6 +916,7 @@ def nb3_reals(*, plan_dir=None, out_dir=None, log: Log = print, publish=True) ->
     gi_root = _find_input(env, S["genimage"]["slug"], required=False)
     gdf = plan_df(d, "genimage_B_fake")
     if gi_root and len(gdf):
+        fam_of = (gdf.drop_duplicates("gen").set_index("gen")["family"].to_dict() if "family" in gdf else {})
         ents = [{"key": f"gi:{f}", "path": os.path.join(gi_root, f), "file": f, "gen": g}
                 for f, g in zip(gdf.file, gdf.gen)]
 
@@ -879,7 +924,7 @@ def nb3_reals(*, plan_dir=None, out_dir=None, log: Log = print, publish=True) ->
             return {"key": e["key"], "kind": "single", "raw": raw,
                     "meta": {"source": "genimage", "path": e["file"], "row": 0, "label": "fake", "block": "B",
                              "role": "train", "stratum": "B-fake-genimage", "gen": e["gen"],
-                             "family": gdf.set_index("gen")["family"].get(e["gen"]) if "family" in gdf else None}}
+                             "family": fam_of.get(e["gen"])}}
         J.append(("gi-bfake", lambda done: sources.file_batches(ents, path_key="path", make_item=mk_gi,
                                                                 prefix="gi", done=done), None))
     return _finish(out, "aigi-src-reals", "AIGI source: Open Images, WikiArt, GenImage",
@@ -1364,7 +1409,7 @@ def _quotas(S: dict) -> dict[str, int]:
          "B-real-openimages": oi["B-real"], "A-win-openimages": oi["A-win"], "C-win-openimages": oi["C-win"],
          "B-real-wikiart": S["wikiart"]["quota"]["B-real"], "B-fake-genimage": S["genimage"]["quota"]["B-fake"],
          "A-pair-dda": S["dda"]["quota"]["A-pair"], "C-pair-bfree": S["bfree"]["quota"]["C-pair"]}
-    return q
+    return {k: v for k, v in q.items() if v}        # a source switched off in NB-0 (quota 0) is not a D1 target
 
 
 def publish_manifest(out: str, *, human_ok: bool, log: Log = print) -> str:

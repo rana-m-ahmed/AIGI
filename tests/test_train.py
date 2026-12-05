@@ -341,7 +341,8 @@ def _train(root, out_dir, total=128, fault=None, extra=None):
     os.environ["AIGI_CPU_RANKS"] = "2"
     os.environ["PYTHONPATH"] = ROOT + os.pathsep + os.environ.get("PYTHONPATH", "")
     ov = {"model": dict(TINY), "optim": {"total_images": total, "global_batch": 16, "micro_batch": 4},
-          "run": {"flags_every": 2, "log_every": 2, "ckpt_every_min": 0.0}}
+          "data": {"val_frac": 0.15},
+          "run": {"flags_every": 2, "log_every": 2, "ckpt_every_min": 0.0, "eval_every_images": 48}}
     for k, v in (extra or {}).items():
         ov.setdefault(k, {}).update(v)
     out = os.path.join(root, "out")
@@ -369,6 +370,8 @@ def test_parts_2_3_end_to_end_cpu(fx, tmp_path):
     start = [e for e in ev if e.get("event") == "start"][0]
     assert start["rank_world"] == 2 and start["accum"] == 2
     assert os.path.exists(os.path.join(out_dir, "final_ema.pt"))
+    vals = [e for e in ev if e.get("event") == "val"]
+    assert vals and vals[-1]["n"] > 0 and start["val_units"] > 0, "held-out validation did not run"
     # continue the same run with a larger budget: resumes, does not restart
     r2, ev2, _ = _train(fx, out_dir, total=160)
     st2 = [e for e in ev2 if e.get("event") == "start"][0]

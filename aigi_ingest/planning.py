@@ -27,23 +27,30 @@ def prompt_key(p: object) -> str:
 # ------------------------------------------------------------------ indexing
 
 def index_files(fs, files: list[str], meta_cols: list[str], *, threads: int = 8,
-                open_kw: dict | None = None, log: Callable[[str], None] = print) -> pd.DataFrame:
+                open_kw: dict | None = None, log: Callable[[str], None] = print,
+                optional: Iterable[str] = ()) -> pd.DataFrame:
     """Read Parquet footers + small metadata columns only. Adds path, rg, row (file-level),
-    rg_rows, rg_bytes. Fails loudly, with the real schema, if a column is missing."""
+    rg_rows, rg_bytes. Fails loudly, with the real schema, if a required column is missing;
+    columns listed in `optional` are read when present and filled with None otherwise."""
     open_kw = open_kw or {}
+    optional = set(optional)
 
     def one(path: str) -> pd.DataFrame:
         with fs.open(path, "rb", **open_kw) as f:
             pf = pq.ParquetFile(f, pre_buffer=True)
             names = pf.schema_arrow.names
-            missing = [c for c in meta_cols if c not in names]
+            missing = [c for c in meta_cols if c not in names and c not in optional]
             if missing:
                 raise KeyError(f"{path}: columns {missing} not in schema {names}")
+            present = [c for c in meta_cols if c in names]
             md = pf.metadata
             parts, off = [], 0
             for rg in range(md.num_row_groups):
                 n = md.row_group(rg).num_rows
-                df = pf.read_row_group(rg, columns=meta_cols).to_pandas()
+                df = pf.read_row_group(rg, columns=present).to_pandas()
+                for c in meta_cols:
+                    if c not in present:
+                        df[c] = None
                 df["path"], df["rg"] = path, rg
                 df["row"] = np.arange(off, off + n)
                 df["rg_rows"], df["rg_bytes"] = n, md.row_group(rg).total_byte_size
@@ -84,22 +91,31 @@ def sample_files(files: list[str], frac: float, seed: int) -> list[str]:
 # ------------------------------------------------------------------ family table
 
 _RULES: list[tuple[str, str, str, object]] = [
-    # (regex, family, base model, VAE-or-not). Order matters: first match wins.
+    # (regex, family, base model, VAE-or-not). Order matters: first match wins. Short tokens are
+    # word-bounded: "dit" must not hit "reddit"/"edit", "imagen" must not hit "imagenet".
     (r"openjourney|midjourney-?style|mdjrny", "SD1.x/2.x", "sd1", True),   # SD fine-tunes, NOT Midjourney
     (r"midjourney|\bmj[-_ ]?v?\d", "Midjourney", "midjourney", None),
     (r"gpt[-_ ]?image|gpt[-_ ]?4o|dall[-_ ·]?e|dalle", "DALL-E/GPT-image", "openai", None),
     (r"flux", "FLUX", "flux", True),
     (r"sd[-_ ]?3|stable[-_ ]?diffusion[-_ ]?3", "SD3/3.5", "sd3", True),
     (r"sdxl|xl[-_ ]?base|xl[-_ ]?turbo|playground|pony", "SDXL", "sdxl", True),
-    (r"stable[-_ ]?diffusion|\bsd[-_ ]?(v)?(1|2)|\bsd[-_]?\d\.\d|runwayml|compvis|wukong", "SD1.x/2.x", "sd1", True),
-    (r"imagen|gemini|nano[-_ ]?banana", "Imagen/Gemini", "google", False),
+    (r"stable[-_ ]?diffusion|\bsd[-_ ]?(v)?(1|2)|\bsd[-_]?\d\.\d|sdv[45]\b|runwayml|compvis|wukong",
+     "SD1.x/2.x", "sd1", True),
+    (r"imagen(?!et)|gemini|nano[-_ ]?banana", "Imagen/Gemini", "google", False),
     (r"biggan|stylegan|progan|gigagan|\bgan\b|cyclegan|stargan", "GAN", "gan", False),
-    (r"llamagen|\bvar\b|janus|infinity|autoregressive|emu3|lumina[-_ ]?mgpt|vqgan|vqdm|parti", "autoregressive", "ar", False),
-    (r"\badm\b|glide|guided[-_ ]?diffusion|dit\b|deepfloyd|if[-_ ]i", "pixel-diffusion", "pixel", False),
-    (r"pixart|hunyuan|kandinsky|wurstchen|kolors|sana|cogview|lumina|qwen[-_ ]?image|hidream|z[-_ ]?image",
+    (r"llamagen|\bvar\b|janus|infinity|autoregressive|emu3|lumina[-_ ]?mgpt|vqgan|vqdm|\bparti\b",
+     "autoregressive", "ar", False),
+    (r"\badm\b|glide|guided[-_ ]?diffusion|\bdit\b|deepfloyd|\bif[-_ ]i\b", "pixel-diffusion", "pixel", False),
+    (r"pixart|hunyuan|kandinsky|wurstchen|kolors|\bsana\b|cogview|lumina|qwen[-_ ]?image|hidream|z[-_ ]?image",
      "other-latent", "other", True),
-    (r"ideogram|recraft|leonardo|firefly|seedream|grok|aurora|reve", "closed-other", "closed", None),
+    (r"ideogram|recraft|leonardo|firefly|seedream|grok|aurora|\breve\b", "closed-other", "closed", None),
 ]
+
+# Community Forensics `architecture` values -> family, used when no name rule matches. Its 4,800
+# open generators are mostly Hugging Face fine-tunes with free-form names; without this fallback
+# nearly all of them would land in "unknown" (excluded) or in the manual review queue.
+ARCH_FAMILY = {"latdiff": ("other-latent", None, True),     # no base cap: free-form fine-tunes "pixdiff": ("pixel-diffusion", "pixel", False),
+               "gan": ("GAN", "gan", False)}
 
 
 def suggest_family(gen: str) -> tuple[str, str, object, bool]:
@@ -111,10 +127,18 @@ def suggest_family(gen: str) -> tuple[str, str, object, bool]:
 
 
 def family_table(gens: pd.DataFrame, t3_gens: set[str]) -> pd.DataFrame:
-    """gens: columns source, gen, n. Produces the DRAFT table a person must review."""
+    """gens: columns source, gen, n (+ optional arch). Produces the DRAFT table a person must
+    review. A name rule wins; otherwise a known architecture (CF) gives the family, unflagged:
+    commercial T2 families always come from name rules, which run first."""
     rows = []
+    has_arch = "arch" in gens.columns
     for r in gens.itertuples(index=False):
         fam, base, vae, needs = suggest_family(r.gen)
+        arch = str(getattr(r, "arch", "") or "").lower() if has_arch else ""
+        note = ""
+        if fam == "unknown" and arch in ARCH_FAMILY:
+            fam, base, vae = ARCH_FAMILY[arch]
+            needs, note = False, f"family from architecture={arch}"
         # T3 membership wins: e.g. midjourney-7 is test-only, so it stays out of T2 and training
         role = "t3" if r.gen in t3_gens else ("t2" if fam in T2_FAMILIES else "train")
         if fam == "unknown":
@@ -140,6 +164,18 @@ def load_reviewed_table(path: str) -> pd.DataFrame:
     if df.duplicated(["source", "gen"]).any():
         raise ValueError("duplicate (source, gen) rows in family table")
     return df
+
+
+def genimage_generator(relpath: str, aliases: dict[str, str]) -> str | None:
+    """Canonical GenImage generator for a file path, whatever the mirror's folder naming
+    (`ADM/...`, `imagenet_ai_0508_adm/...`, `tiny_genimage_data/imagenet_ai_0424_sdv5/...`).
+    aliases: canonical name -> regex (SPEC['genimage']['aliases']). None = not recognised."""
+    parts = [p.lower() for p in relpath.replace("\\", "/").split("/")[:-1]]
+    for part in parts:
+        for name, rx in aliases.items():
+            if re.search(rx, part, re.I):
+                return name
+    return None
 
 
 # ------------------------------------------------------------------ planner

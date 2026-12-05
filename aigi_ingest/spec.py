@@ -18,6 +18,7 @@ SPEC: dict = {
         "reddit_glob": "reddit/test-*.parquet",
         "train_index_frac": 0.15,
         "civitai_index_frac": 0.30,
+        "civitai_gen_cols": ["model", "base_model"],   # supplement schema differs from core: first present wins
         "cols": {"img": "image", "gen": "model", "label": "label", "sha": "image_sha256",
                  "prompt": "prompt", "date": "release_date"},
         "real_label": "real",
@@ -30,6 +31,7 @@ SPEC: dict = {
     "cf": {
         "repo": "OwensLab/CommunityForensics-Small",
         "glob": "data/*.parquet",
+        "fake_label": "1",                 # dataset card: "Fake/Real label. (1: Fake, 0: Real)"
         "cols": {"img": "image_data", "gen": "model_name", "label": "label", "arch": "architecture",
                  "subset": "subset", "real_src": "real_source", "nsfw": "nsfw_flag", "fmt": "format"},
         "cap_gen": 20, "cap_base": 1500,
@@ -46,7 +48,13 @@ SPEC: dict = {
     "genimage": {"slug": "tiny-genimage", "quota": {"B-fake": 5000},
                  "keep_generators": ["stable_diffusion_v_1_4", "stable_diffusion_v_1_5", "wukong",
                                      "adm", "glide", "vqdm"],
-                 "fake_dir_regex": r"(?:^|/)(ai|fake|1_fake)(?:/|$)"},
+                 "fake_dir_regex": r"(?:^|/)(ai|fake|1_fake)(?:/|$)",
+                 # folder-name patterns -> canonical generator (Kaggle mirrors keep the original
+                 # GenImage names, e.g. imagenet_ai_0424_sdv5, imagenet_glide)
+                 "aliases": {"stable_diffusion_v_1_4": r"sdv4|stable_diffusion_v_?1_?4|sd_?v?1\.?4",
+                             "stable_diffusion_v_1_5": r"sdv5|stable_diffusion_v_?1_?5|sd_?v?1\.?5",
+                             "wukong": r"wukong", "adm": r"(?:^|_)adm$|^adm", "glide": r"glide",
+                             "vqdm": r"vqdm", "midjourney": r"midjourney", "biggan": r"biggan"}},
     "coco": {"slug": "coco-2017-dataset", "train_glob": "**/train2017/*.jpg"},
     "dda": {"repo": "Junwei-Xi/DDA-Training-Set",
             "parts": [f"DDA-Training-Set_split.z{i:02d}" for i in range(1, 11)] + ["DDA-Training-Set_split.zip"],

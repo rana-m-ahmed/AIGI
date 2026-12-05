@@ -159,7 +159,9 @@ def build(root: str, port: int) -> dict:
 
     # ------------------------------------------------ Community Forensics (one row group per file)
     cfd = os.path.join(hf, "OwensLab", "CommunityForensics-Small")
-    cf_gens = [f"user{i}/sd15-finetune-{i}" for i in range(12)] + ["stylegan2-ffhq", "dall-e-3-cf", "pixart-alpha"]
+    # real CF naming: many free-form HF ids with no recognisable family in the name
+    cf_gens = ([f"user{i}/sd15-finetune-{i}" for i in range(6)] + [f"artist{i}/onimai-characters-{i}" for i in range(6)]
+               + ["stylegan2-ffhq", "dall-e-3-cf", "pixart-alpha"])
     for k in range(3):
         rows = []
         for i in range(70):
@@ -170,11 +172,12 @@ def build(root: str, port: int) -> dict:
                 a = _img(s, int(rng.integers(400, 700)), int(rng.integers(400, 700)), False)
                 data, model = (_enc(a, "PNG") if src == "FFHQ" else _jpeg(a, rng)), "real"
             else:
-                src, model = None, cf_gens[(i + k * 7) % len(cf_gens)]
+                # as on the dataset card, fakes ALSO carry real_source (the prompts' real set)
+                src, model = "LAION", cf_gens[(i + k * 7) % len(cf_gens)]
                 a = _img(s, 512, 512, True)
                 data = _enc(a, "PNG")
             rows.append({"image_data": data, "model_name": model, "label": "0" if real else "1",
-                         "architecture": "real" if real else ("gan" if "gan" in model else "latent-diffusion"),
+                         "architecture": "real" if real else ("GAN" if "gan" in model else "LatDiff"),
                          "subset": "systematic", "real_source": src, "nsfw_flag": bool(i == 13),
                          "format": "png", "resolution": "512"})
         _write_parquet(os.path.join(cfd, "data", f"HFCF_small_{k}.parquet"), rows, 10 ** 6, image_struct=False)
@@ -250,9 +253,13 @@ def build(root: str, port: int) -> dict:
         os.makedirs(d, exist_ok=True)
         for i in range(45):
             open(os.path.join(d, f"w{style}{i}.jpg"), "wb").write(_jpeg(_img(nxt(), 420, 520, False), rng))
-    for g in ("adm", "glide", "stable_diffusion_v_1_4", "midjourney", "biggan"):
-        d = os.path.join(ki, "tiny-genimage", g, "ai")
-        n_ = os.path.join(ki, "tiny-genimage", g, "nature")
+    # Kaggle tiny-genimage keeps GenImage's own folder names; one generator sits one level deeper
+    gi_dirs = {"adm": "imagenet_ai_0508_adm/train", "glide": "imagenet_glide/train",
+               "stable_diffusion_v_1_5": "tiny_genimage_data/imagenet_ai_0424_sdv5/train",
+               "midjourney": "imagenet_midjourney/train", "biggan": "imagenet_ai_0419_biggan/train"}
+    for g, sub_dir in gi_dirs.items():
+        d = os.path.join(ki, "tiny-genimage", sub_dir, "ai")
+        n_ = os.path.join(ki, "tiny-genimage", sub_dir, "nature")
         os.makedirs(d, exist_ok=True)
         os.makedirs(n_, exist_ok=True)
         size = 128 if g == "biggan" else (256 if g in ("adm", "glide") else 512)

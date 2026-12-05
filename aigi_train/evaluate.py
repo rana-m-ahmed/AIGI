@@ -99,18 +99,23 @@ class OriginalsDataset:
         from aigi_ingest.config import GateCfg
         from aigi_ingest.gates import decode_normalize
         r = self.rows.iloc[i]
-        raw = self.reader.read(r["path"], r["offset"], r["size"])
-        meta = {"i": i, "err": None}
+        meta = {"i": i, "err": None, "failed": False}
         try:
-            arr, info = decode_normalize(raw, GateCfg(max_pixels=200_000_000), strict_alpha=False)
-            meta.update(fmt=info.fmt, qf=info.qf, sub=info.subsampling, w=arr.shape[1], h=arr.shape[0])
-        except Exception as e:  # noqa: BLE001  (undecodable by the gate: plain decode, still scored)
-            arr = decode_rgb(raw)
-            meta.update(fmt=None, qf=None, sub=None, w=arr.shape[1], h=arr.shape[0], err=str(e)[:80])
-        meta["cond"] = condition_of(meta["fmt"], meta["qf"], meta["sub"], meta["w"], meta["h"],
-                                    self.ecfg.qf_bands, self.ecfg.res_bands)
-        arr = perturb(arr, self.pspec)      # conditions describe the ORIGINAL bytes
-        return torch.from_numpy(crops_of(arr, self.s, self.k)).permute(0, 3, 1, 2).contiguous(), meta
+            raw = self.reader.read(r["path"], r["offset"], r["size"])
+            try:
+                arr, info = decode_normalize(raw, GateCfg(max_pixels=200_000_000), strict_alpha=False)
+                meta.update(fmt=info.fmt, qf=info.qf, sub=info.subsampling, w=arr.shape[1], h=arr.shape[0])
+            except Exception as e:  # noqa: BLE001  (undecodable by the gate: plain decode, still scored)
+                arr = decode_rgb(raw)
+                meta.update(fmt=None, qf=None, sub=None, w=arr.shape[1], h=arr.shape[0], err=str(e)[:80])
+            meta["cond"] = condition_of(meta["fmt"], meta["qf"], meta["sub"], meta["w"], meta["h"],
+                                        self.ecfg.qf_bands, self.ecfg.res_bands)
+            arr = perturb(arr, self.pspec)      # conditions describe the ORIGINAL bytes
+            x = crops_of(arr, self.s, self.k)
+        except Exception as e:  # noqa: BLE001  one unreadable image must not kill a multi-hour run
+            meta.update(fmt=None, qf=None, sub=None, w=0, h=0, cond="failed", failed=True, err=str(e)[:120])
+            x = np.zeros((1, self.s, self.s, 3), np.uint8)
+        return torch.from_numpy(np.ascontiguousarray(x)).permute(0, 3, 1, 2).contiguous(), meta
 
 
 def _collate(b):
@@ -134,8 +139,8 @@ def score_originals(model: Detector, rows: pd.DataFrame, ecfg: EvalCfg, device, 
         for m, k in zip(metas, n):
             v = lg[o:o + k]
             o += k
-            m["score"] = float(v.mean() if ecfg.agg == "mean" else v.max())
-            m["score_c0"] = float(v[0])
+            m["score"] = float("nan") if m["failed"] else float(v.mean() if ecfg.agg == "mean" else v.max())
+            m["score_c0"] = float("nan") if m["failed"] else float(v[0])
             out.append(m)
         if (j + 1) % 50 == 0:
             log(f"  scored {len(out)}/{len(ds)}")
@@ -197,7 +202,7 @@ def fit_temperature(scores: np.ndarray, y: np.ndarray) -> tuple[float, float]:
         loss.backward()
         return loss
     opt.step(closure)
-    return float(1 / a.clamp_min(1e-3)), float(b)
+    return float(1 / a.detach().clamp_min(1e-3)), float(b.detach())
 
 
 def zscore_by_rcal(df: pd.DataFrame, score: str = "score") -> pd.Series:
@@ -208,9 +213,13 @@ def zscore_by_rcal(df: pd.DataFrame, score: str = "score") -> pd.Series:
 # ------------------------------------------------------------------ report
 
 def evaluate_scores(scored: pd.DataFrame, ecfg: EvalCfg, *, report_t3: bool = False, score: str = "score") -> dict:
-    """Thresholds from R-cal reals only; metrics on T2 (and T3 once)."""
+    """Thresholds from R-cal reals only; metrics on T2 (and T3 once). Images that could not be
+    read or scored are reported and left out (never silently counted as real or fake)."""
+    bad = scored[score].isna()
+    n_failed = {k: int(v) for k, v in scored[bad].role.value_counts().items()}
+    scored = scored[~bad]
     rcal = scored[(scored.role == "rcal") & (scored.y == 0)]
-    rep: dict = {"n": {k: int(v) for k, v in scored.role.value_counts().items()}, "eps": {}}
+    rep: dict = {"n": {k: int(v) for k, v in scored.role.value_counts().items()}, "n_failed": n_failed, "eps": {}}
     roles = ["t2"] + (["t3"] if report_t3 else [])
     for eps in ecfg.eps:
         tg = conformal_threshold(rcal[score].to_numpy(), eps)

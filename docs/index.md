@@ -3,7 +3,7 @@
 A generalizable AI-generated-image detector built on Kaggle. **Part 1** (`aigi_ingest`, NB-0…NB-6,
 CPU): ~300K candidate images from 10+ sources become ~220K verified 256 px training crops plus
 untouched evaluation sets. **Parts 2–3** (`aigi_train`, NB-7…NB-9, GPU T4 ×2): aligned-pair
-generation, DDP LoRA fine-tuning, real-only condition-calibrated evaluation. Version **2.1.0**.
+generation, DDP LoRA fine-tuning, real-only condition-calibrated evaluation. Version **2.2.0**.
 
 ## Read in this order
 
@@ -56,6 +56,7 @@ tests/
   conftest.py fixtures.py run_e2e.py   synthetic images, fixture world + local Range HTTP server
   test_core.py test_pipeline.py test_sources.py test_shortcuts.py test_v2.py test_notebooks.py
   test_train.py   aigi_train units + CPU/gloo 2-rank end-to-end (OOM/NaN fault injection)
+  test_v22.py     regressions for the v2.2 QA pass (dataset layouts, balance, DDP, evaluation)
 docs/                      this folder
 ```
 
@@ -82,8 +83,8 @@ Helpers: `load_plan` (+`_plan_id`, code-version check), `plan_df`, `_run_jobs`/`
 
 ```bash
 pip install -e ".[full]" pytest nbclient nbformat ipykernel   # local dev
-pytest -q -m "not slow"          # 58 tests, ~30 s
-pytest -q                        # 62 tests, ~25 min (statistical, CPU training e2e, all 10 notebooks)
+pytest -q -m "not slow"          # 91 tests, ~30 s
+pytest -q                        # 95 tests, ~25 min (statistical, CPU training e2e, all 10 notebooks)
 python tests/run_e2e.py /tmp/fx  # all jobs on the fixture world, prints gate results
 python notebooks/build_notebooks.py   # regenerate notebooks after editing the generator
 ```

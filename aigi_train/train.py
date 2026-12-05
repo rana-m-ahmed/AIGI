@@ -30,7 +30,7 @@ import torch.nn.functional as F
 
 from . import ckpt
 from .config import TrainConfig
-from .data import CropDataset, StepBatchSampler, attach_paths, training_rows, unit_table
+from .data import CropDataset, StepBatchSampler, attach_paths, h64, split_validation, training_rows, unit_table
 from .model import EMA, Detector, set_fp32_level
 
 EXIT_OOM, EXIT_HANG = 3, 4
@@ -120,7 +120,8 @@ def run(spec: dict) -> dict:
         dist.barrier()
     if rank != 0:
         rows = attach_paths(training_rows(idx, cfg.data.blocks), spec.get("roots") or {}, cache, log=lambda *_: None)
-    units = unit_table(rows, cfg.data)
+    units, val_units = split_validation(unit_table(rows, cfg.data), cfg.data.val_frac, cfg.data.seed)
+    val_rows = _val_rows(val_units, cfg.data.val_max, cfg.data.seed)
 
     # ---------------- resume state, batch geometry
     st = ckpt.latest([out] + list(spec.get("resume_dirs") or []), cfg.name)
@@ -128,6 +129,8 @@ def run(spec: dict) -> dict:
     ceil = ckpt.read_ceiling(out)
     if ceil:
         mb = min(mb, ceil)
+    if st and st.get("micro_batch"):        # a later session must not undo an OOM reduction or change
+        mb = min(mb, int(st["micro_batch"]))  # the step geometry the run was started with
     accum = max(1, math.ceil(cfg.optim.global_batch / (world * mb)))
     per_step = world * mb * accum
     total = max(1, cfg.optim.total_images // per_step)
@@ -136,6 +139,7 @@ def run(spec: dict) -> dict:
     level = int(st.get("fp32_level", max(0, cfg.model.fp32_level))) if st else max(0, cfg.model.fp32_level)
     log({"event": "start", "rank_world": world, "micro_batch": mb, "accum": accum, "global_batch": per_step,
          "total_steps": total, "start_step": start, "fp32_level": level, "units": len(units),
+         "val_units": len(val_units), "val_images": len(val_rows),
          "images": len(rows), "resumed_from": st.get("_path") if st else None, "device": str(dev)})
     if start >= total:
         log({"event": "already_complete", "step": start})
@@ -164,6 +168,7 @@ def run(spec: dict) -> dict:
             model, device_ids=[local] if use_cuda else None)
 
     ds = CropDataset(rows, cfg.data, cfg.model.img_size, augment_on=True)
+    vds = CropDataset(rows, cfg.data, cfg.model.img_size, augment_on=False)
     sampler = StepBatchSampler(units, seed=cfg.data.seed, rank=rank, micro_batch=mb, accum=accum,
                                start_step=start, total_steps=total)
     nw = int(spec.get("workers", cfg.data.workers))
@@ -174,6 +179,7 @@ def run(spec: dict) -> dict:
     hb = Heartbeat(cfg.run.hang_timeout_min * 60, log)
     last_ck = time.time()
     nonfinite, skips_since_flag, step = 0, 0, start
+    bad_loss, bad_loss_since_flag = 0, 0
     stop_file = os.path.join(out, "STOP")
     stats = {"loss": 0.0, "rank": 0.0, "n": 0, "t": time.time()}
     amp = torch.autocast(device_type="cuda", dtype=torch.float16) if use_cuda else contextlib.nullcontext()
@@ -201,6 +207,11 @@ def run(spec: dict) -> dict:
                     loss = F.binary_cross_entropy_with_logits(logits, ys)
                     rl = pair_rank_loss(logits, y, unit, cfg.optim.pair_rank_margin)
                     tot = loss + cfg.optim.pair_rank_weight * rl
+                    if not bool(torch.isfinite(tot.detach())):
+                        # a non-finite FORWARD (fp16 activation overflow) is what an fp32 level fixes;
+                        # a gradient overflow alone is the GradScaler's normal job and is not counted here
+                        bad_loss += 1
+                        bad_loss_since_flag += 1
                     scaler.scale(tot / accum).backward()
                 stats["loss"] += float(loss.detach())
                 stats["rank"] += float(rl.detach())
@@ -230,12 +241,14 @@ def run(spec: dict) -> dict:
                      "pair_rank": round(stats["rank"] / n, 4), "lr": opt.param_groups[0]["lr"],
                      "gnorm": float(gn) if finite else None, "scale": scaler.get_scale() if use_cuda else 1.0,
                      "img_s": round(per_step * (stats["n"] / accum) / max(dt, 1e-6), 1),
-                     "nonfinite": nonfinite, "fp32_level": level,
+                     "nonfinite": nonfinite, "bad_loss": bad_loss, "fp32_level": level,
                      "mem_gb": round(torch.cuda.max_memory_allocated(dev) / 2 ** 30, 2) if use_cuda else 0.0})
                 stats = {"loss": 0.0, "rank": 0.0, "n": 0, "t": time.time()}
 
             if step % cfg.run.flags_every == 0 or step == total:
-                burst = skips_since_flag >= max(1, int(cfg.run.flags_every * cfg.run.nonfinite_burst_frac))
+                burst = bad_loss_since_flag >= max(1, int(cfg.run.flags_every * cfg.run.nonfinite_loss_burst_frac))
+                if skips_since_flag >= max(1, int(cfg.run.flags_every * cfg.run.nonfinite_burst_frac)):
+                    log({"event": "overflow_skips", "step": step, "skipped": skips_since_flag}, force=True)
                 flags = torch.tensor([float(time.time() > deadline or os.path.exists(stop_file)),
                                       float(burst),
                                       float(rank == 0 and time.time() - last_ck > cfg.run.ckpt_every_min * 60)],
@@ -243,7 +256,7 @@ def run(spec: dict) -> dict:
                 if distributed:
                     dist.all_reduce(flags, op=dist.ReduceOp.MAX)
                 stop, burst, due = (bool(v) for v in flags.tolist())
-                skips_since_flag = 0
+                skips_since_flag = bad_loss_since_flag = 0
                 if burst and level < 3:
                     level += 1
                     set_fp32_level(model.backbone, level)
@@ -254,6 +267,11 @@ def run(spec: dict) -> dict:
                 if stop:
                     log({"event": "stopped", "step": step, "reason": "deadline or STOP file"})
                     break
+            ev = cfg.run.eval_every_images
+            if len(val_rows) and ev and (step * per_step // ev > (step - 1) * per_step // ev or step == total):
+                validate(model, ema, vds, val_rows, rank=rank, world=world, dev=dev, mb=mb, use_cuda=use_cuda,
+                         distributed=distributed, step=step, log=log)
+                hb.beat()
     except torch.cuda.OutOfMemoryError as e:
         new = max(1, mb // 2)
         ckpt.write_ceiling(out, rank, new)
@@ -267,6 +285,63 @@ def run(spec: dict) -> dict:
     _finish(cfg, out, model, ema, rank, distributed, log, done=done, step=step, total=total,
             extra=(opt, scaler, level, mb, accum, use_cuda))
     return {"complete": done, "step": step, "total": total, "fp32_level": level, "nonfinite": nonfinite}
+
+
+def _val_rows(val_units, n_max: int, seed: int) -> np.ndarray:
+    """Row indices of held-out units in a fixed hash order, whole units only, about n_max images."""
+    if not len(val_units):
+        return np.zeros(0, np.int64)
+    order = np.argsort([h64(seed, "val-order", u) for u in val_units["unit"]])
+    out: list[int] = []
+    for i in order:
+        if len(out) >= n_max:
+            break
+        out.extend(int(r) for r in val_units["members"].iloc[i])
+    return np.asarray(out, np.int64)
+
+
+@torch.no_grad()
+def validate(model, ema, vds, val_rows, *, rank, world, dev, mb, use_cuda, distributed, step, log) -> dict | None:
+    """Score held-out crops with the EMA weights (what is shipped), each rank a slice, gathered on
+    every rank. Every rank must call this at the same step (it contains a collective)."""
+    params = {n: p for n, p in model.named_parameters() if n in ema.shadow}
+    backup = {n: p.detach().clone() for n, p in params.items()}
+    for n, p in params.items():
+        p.copy_(ema.shadow[n].to(p.dtype))
+    model.eval()
+    mine = val_rows[rank::world]
+    res = []
+    amp = torch.autocast(device_type="cuda", dtype=torch.float16) if use_cuda else contextlib.nullcontext()
+    for i in range(0, len(mine), mb):
+        items = [vds[(int(r), 0)] for r in mine[i:i + mb]]
+        x = torch.stack([it[0] for it in items]).to(dev)
+        with amp:
+            lg = model(x).float().cpu().numpy()
+        res += [(int(it[3]), int(it[1]), int(it[2]), float(v)) for it, v in zip(items, lg)]
+    for n, p in params.items():
+        p.copy_(backup[n])
+    model.train()
+    if distributed:
+        allres: list = [None] * world
+        dist.all_gather_object(allres, res)
+        res = [r for part in allres for r in part]
+    if rank != 0 or not res:
+        return None
+    _, y, unit, s = (np.array(c) for c in zip(*res))
+    rep = {"event": "val", "step": step, "n": len(y), "loss": float(np.mean(np.logaddexp(0, s) - y * s)),
+           "acc": float(np.mean((s > 0) == (y == 1)))}
+    if len(np.unique(y)) == 2:
+        from sklearn.metrics import roc_auc_score
+        rep["auc"] = float(roc_auc_score(y, s))
+        rep["bacc"] = float(np.mean([(s[y == 1] > 0).mean(), (s[y == 0] <= 0).mean()]))
+    pairs = {}
+    for yy, u, v in zip(y, unit, s):
+        pairs.setdefault(u, {})[yy] = v
+    pv = [d[1] > d[0] for d in pairs.values() if len(d) == 2]
+    if pv:
+        rep["pair_acc"] = float(np.mean(pv))      # fake member scored above its own real
+    log(rep)
+    return rep
 
 
 def _save(out, step, model, ema, opt, scaler, cfg, level, mb, accum, use_cuda, log) -> None:

@@ -19,6 +19,7 @@ import pandas as pd
 import torch
 from PIL import Image
 
+SET_ALIASES = {"laion": "openfake"}     # T2-real-laion is the real half of the OpenFake T2 set
 META_COLS = ["is_jpeg", "qf", "sub", "log_w", "log_h", "aspect", "bpp", "is_png", "is_webp"]
 
 
@@ -58,7 +59,11 @@ def nuisance_audit(scored: pd.DataFrame, by: str = "stratum_src") -> pd.DataFram
     d = scored.copy()
     d["y"] = (d["label"] == "fake").astype(int)
     if by == "stratum_src":
-        d[by] = d["stratum"].str.split("-").str[-1]
+        # a test SET = role + source; OpenFake's reals are stored as "laion" but belong with its fakes
+        src = d["stratum"].str.split("-").str[-1].replace(SET_ALIASES)
+        d[by] = (d["role"].astype(str) + ":" + src) if "role" in d else src
+        if "role" in d:              # pooled per role too: shortcuts that only appear across sources
+            d = pd.concat([d, d.assign(**{by: d["role"].astype(str) + ":ALL"})], ignore_index=True)
     out = []
     for src, sub in d.groupby(by):
         if sub["y"].nunique() < 2:

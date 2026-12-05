@@ -21,7 +21,10 @@ class ModelCfg:
     lora_targets: tuple = ("qkv", "proj")  # sub-module names inside each block's attn / mlp
     lora_mlp: bool = False               # also adapt mlp.fc1 / fc2
     lora_last_n: int = 0                 # 0 = every block, else only the last n
-    head_layers: tuple = (-1,)           # intermediate blocks fed to the head (negative = from end)
+    head_layers: tuple = (-1, -7, -13)   # blocks fed to the head (negative = from end). Mid-depth
+                                         # tokens keep more low-level generation traces than the last
+                                         # block; ViT-L: blocks 11, 17, 23. LoRA is only placed up to
+                                         # the deepest one (deeper blocks never run).
     head_dim: int = 256
     head_heads: int = 4
     head_dropout: float = 0.1
@@ -34,7 +37,10 @@ class DataCfg:
     seed: int = 1234
     blocks: tuple = ("A", "B", "C")
     block_weights: dict = field(default_factory=lambda: {"A": 0.35, "B": 0.45, "C": 0.20})
-    family_temperature: float = 0.5      # within a block: p(family) ~ n_family ** T (1 = proportional)
+    family_temperature: float = 0.5      # within a block and class: p(family) ~ n_family ** T (1 = proportional)
+    class_balance: bool = True           # single crops of a block: half the weight real, half fake
+    val_frac: float = 0.01               # share of training GROUPS held out for validation (never trained on)
+    val_max: int = 4000                  # validation crops scored per check
     workers: int = 2                     # DataLoader workers per rank (Kaggle T4x2 has 4 vCPUs)
     prefetch: int = 4
     # label-independent augmentation, drawn once per GROUP (pair members get identical ops)
@@ -79,9 +85,9 @@ class RunCfg:
     log_every: int = 25
     hang_timeout_min: float = 15.0       # no progress for this long -> exit -> torchrun restart
     nccl_timeout_min: float = 10.0
-    nonfinite_burst_frac: float = 0.2    # skipped steps / flags_every above which the fp32 level escalates
-    eval_every_images: int = 200_000     # quick T2 subset check (rank 0)
-    eval_subset: int = 2000
+    nonfinite_burst_frac: float = 0.2    # skipped (overflowed) steps / flags_every: logged as a warning only
+    eval_every_images: int = 200_000     # held-out validation (all ranks, EMA weights) every N images
+    nonfinite_loss_burst_frac: float = 0.1   # non-finite LOSSES / flags_every above which fp32 escalates
 
 
 @dataclass

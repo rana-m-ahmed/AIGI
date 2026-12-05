@@ -79,7 +79,12 @@ def training_rows(index: pd.DataFrame, blocks=("A", "B", "C")) -> pd.DataFrame:
 
 
 def unit_table(rows: pd.DataFrame, cfg: DataCfg) -> pd.DataFrame:
-    """One row per unit with its member row indices and sampling probability."""
+    """One row per unit with its member row indices and sampling probability.
+
+    p(unit) = w_block * p(kind | block) * p(family | block, kind) / n_units(family), where kind is
+    real single / fake single / pair. With class_balance the singles' share of a block is split
+    equally between real and fake, so the many fake families (or the few real strata) cannot tilt
+    the class prior the detector learns; pairs are balanced by construction."""
     g = rows.groupby("unit", sort=True)
     u = pd.DataFrame({"members": g.indices.values()}, index=list(g.indices.keys()))
     first = rows.loc[[m[0] for m in u["members"]]]
@@ -88,17 +93,38 @@ def unit_table(rows: pd.DataFrame, cfg: DataCfg) -> pd.DataFrame:
     u["family"] = fam.astype(str).to_numpy()
     u["n_img"] = u["members"].map(len)
     u["group_id"] = first["group_id"].to_numpy()
-    # p(unit) = w_block * p(family | block) / n_units(family)
+    y = first["y"].to_numpy() if "y" in first else (first["label"] == "fake").to_numpy().astype(int)
+    u["kind"] = np.where(u["n_img"].to_numpy() > 1, "pair", np.where(y == 1, "fake", "real"))
     w = np.zeros(len(u))
     bw = {b: cfg.block_weights.get(b, 0.0) for b in u["block"].unique()}
     tot = sum(bw.values()) or 1.0
     for b, sub in u.groupby("block"):
-        nf = sub.groupby("family").size()
-        pf = nf.astype(float) ** cfg.family_temperature
-        pf /= pf.sum()
-        w[u.index.get_indexer(sub.index)] = (bw[b] / tot) * sub["family"].map(pf / nf).to_numpy()
+        kinds = sub["kind"].value_counts()
+        n_single = int(kinds.get("real", 0) + kinds.get("fake", 0))
+        share = {"pair": kinds.get("pair", 0) / len(sub)}
+        singles = [k for k in ("real", "fake") if kinds.get(k, 0)]
+        for k in singles:
+            share[k] = ((1 - share["pair"]) / len(singles) if cfg.class_balance
+                        else (1 - share["pair"]) * kinds[k] / max(1, n_single))
+        for k, sk in sub.groupby("kind"):
+            nf = sk.groupby("family").size()
+            pf = nf.astype(float) ** cfg.family_temperature
+            pf /= pf.sum()
+            w[u.index.get_indexer(sk.index)] = (bw[b] / tot) * share[k] * sk["family"].map(pf / nf).to_numpy()
     u["p"] = w / w.sum()
     return u.reset_index(names="unit")
+
+
+def split_validation(units: pd.DataFrame, frac: float, seed: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Hold out whole GROUPS (every crop and both pair members of an image), by hash: the same
+    split on every rank and every session. Returns (train_units renormalised, val_units)."""
+    if frac <= 0:
+        return units, units.iloc[:0]
+    hv = np.array([h64(seed, "val", g) / 2.0 ** 64 for g in units["group_id"]])
+    val = units[hv < frac].reset_index(drop=True)
+    tr = units[hv >= frac].reset_index(drop=True)
+    tr = tr.assign(p=tr["p"] / tr["p"].sum())
+    return tr, val
 
 
 class StepBatchSampler:
@@ -108,22 +134,27 @@ class StepBatchSampler:
                  start_step: int = 0, total_steps: int | None = None) -> None:
         self.members = list(units["members"])
         self.p = units["p"].to_numpy()
+        self.cdf = np.cumsum(self.p)
         self.n_img = units["n_img"].to_numpy()
         self.single = np.flatnonzero(self.n_img == 1)
+        self.single_cdf = np.cumsum(self.p[self.single]) if len(self.single) else None
         self.seed, self.rank, self.mb, self.accum = seed, rank, micro_batch, accum
         self.start, self.total = start_step, total_steps
+
+    @staticmethod
+    def _draw(cdf: np.ndarray, rng) -> int:            # O(log n), not O(n) like rng.choice(p=...)
+        return int(min(np.searchsorted(cdf, rng.random() * cdf[-1], side="right"), len(cdf) - 1))
 
     def batch(self, step: int, a: int) -> list[tuple[int, int]]:
         rng = np.random.default_rng([self.seed, step, a, self.rank])
         out: list[tuple[int, int]] = []
         while len(out) < self.mb:
-            k = int(rng.choice(len(self.p), p=self.p))
+            k = self._draw(self.cdf, rng)
             mem = self.members[k]
             room = self.mb - len(out)
             if len(mem) > room:                 # a pair does not fit: a single instead, else one member
-                if len(self.single):
-                    ps = self.p[self.single] / self.p[self.single].sum()
-                    k = int(self.single[rng.choice(len(self.single), p=ps)])
+                if self.single_cdf is not None:
+                    k = int(self.single[self._draw(self.single_cdf, rng)])
                     mem = self.members[k]
                 else:
                     mem = mem[: room]

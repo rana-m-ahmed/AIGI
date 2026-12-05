@@ -22,6 +22,12 @@
 | D-17 | Fresh torchrun relaunch instead of `--max_restarts` | in-place re-rendezvous failed after a worker exit in testing |
 | D-18 | Native-resolution aligned crops at evaluation, no resize | resize erases traces and reintroduces size shortcuts (Chameleon width shortcut) |
 | D-19 | Checkpoints hold trainable tensors only | a few MB; fits /kaggle/working and loads fast |
+| D-20 | Single crops of a block are class-balanced (½ real, ½ fake) before family temperature | 40+ fake families vs 4 real strata otherwise tilt the learned prior toward "fake" |
+| D-21 | Head reads blocks (-1, -7, -13); LoRA only up to the deepest read block | mid-depth tokens keep low-level traces; deeper adapters would be unused (DDP error) |
+| D-22 | fp32 escalation is triggered by non-finite LOSSES, not by skipped (overflowed) steps | gradient overflow is GradScaler's normal operation; only forward overflow needs fp32 |
+| D-23 | 1 % of training groups held out; EMA weights validated every 200K images on all ranks | monitoring/overfitting signal without touching T2 or T3 |
+| D-24 | CF family from `architecture` when no name rule matches (unflagged); no base cap for it | 4,800 free-form HF ids would otherwise be excluded or swamp manual review |
+| D-25 | Civitai supplement indexed with its own schema; quota → 0 (and dropped from D1) if it cannot be read | supplement schema differs from core; one optional source must not stop NB-0 |
 
 ## Defects found and fixed (do not reintroduce)
 | Version | Defect | Fix |
@@ -40,3 +46,15 @@
 | v2 | Watermark gate silently skippable | required on Kaggle |
 | v2.1 | Gen pairs: real member recorded as lossless (window webp) → D3 saw a fake-only JPEG | record the window's source history on the real (`window_qf`) |
 | v2.1 | TTA crop origin clamped to an unaligned edge | clamp to the last 8-aligned position |
+| v2.2 | CF real label inferred from `real_source`, which fakes also carry → NB-0 crash | label per the card (1 = fake), cross-checked with `architecture == real` |
+| v2.2 | CF base cap applied to `architecture` ("LatDiff") → whole CF latent pool capped at 1,500 | base cap uses the reviewed base model |
+| v2.2 | GenImage folder names (`imagenet_ai_0424_sdv5`…) matched no generator → no GenImage fakes; "imagen" rule hit "imagenet" | alias regexes on any path component (`planning.genimage_generator`) |
+| v2.2 | Family regex substrings: `dit` hit "reddit/edit", `parti` "particle", `reve` "revenge", `sana` … | word boundaries |
+| v2.2 | GenImage family lookup returned a Series for repeated generators | dict lookup |
+| v2.2 | T3 look counter lived only in /kaggle/working → reset every session | max over this output and every attached `t3_looks.json` |
+| v2.2 | One unreadable evaluation image crashed NB-9 | scored as failed, reported in `n_failed`, excluded |
+| v2.2 | Shortcut audit split OpenFake T2 into "laion" reals and "openfake" fakes → never audited | sets keyed by role + source (laion → openfake), plus pooled per role |
+| v2.2 | New session: rank 0 rebuilt the offset cache while rank 1 waited at a barrier (NCCL timeout) | cache built by the launcher before torchrun |
+| v2.2 | Resume could change micro-batch/accumulation (lost OOM ceiling) | resume never exceeds the checkpoint's micro-batch |
+| v2.2 | Sampler drew units with O(n) `rng.choice(p=…)` per sample | O(log n) CDF search |
+| v2.2 | `eval_every_images`/`eval_subset` configured but never used | held-out validation implemented (D-23) |

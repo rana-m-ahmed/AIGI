@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aigi-ingest"
-version = "2.1.0"
+version = "2.2.0"
 description = "Data pipeline (aigi_ingest) and fine-tuning/evaluation (aigi_train) for a generalizable AI-generated image detector (Kaggle 2xT4)"
 requires-python = ">=3.10"
 # Kaggle images already ship numpy/pandas/pyarrow/pillow/scipy/scikit-learn/requests/fsspec/

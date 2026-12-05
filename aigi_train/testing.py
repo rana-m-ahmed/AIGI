@@ -7,7 +7,8 @@ TINY_MODEL = {"backbone": "vit_tiny_patch16_dinov3_qkvb", "pretrained": False, "
 
 TINY_OVERRIDES = {"model": TINY_MODEL,
                   "optim": {"total_images": 96, "global_batch": 16, "micro_batch": 4},
-                  "run": {"flags_every": 2, "log_every": 2, "ckpt_every_min": 0.0}}
+                  "data": {"val_frac": 0.15},
+                  "run": {"flags_every": 2, "log_every": 2, "ckpt_every_min": 0.0, "eval_every_images": 48}}
 
 
 def vae_stub(name: str, dev):

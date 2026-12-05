@@ -211,6 +211,13 @@ def nb8_train(*, manifest_dir: str | None = None, gen_dir: str | None = None, ro
         if pf.get("probe", {}).get("micro_batch"):
             cfg.optim.micro_batch = min(cfg.optim.micro_batch, int(pf["probe"]["micro_batch"]))
     cfg.model.fp32_level = max(0, cfg.model.fp32_level)
+    # Build the shard offset cache HERE, in one process, before torchrun starts: inside the group,
+    # rank 0 scanning hundreds of shards while rank 1 waits at a barrier can exceed the NCCL timeout
+    # (every new Kaggle session starts with an empty cache).
+    from .data import training_rows
+    _idx = pd.concat([pd.read_parquet(p) for p in index], ignore_index=True)
+    attach_paths(training_rows(_idx, cfg.data.blocks), roots or {}, os.path.join(out_dir, "offsets.parquet"), log=log)
+    del _idx
     cfg.run.max_hours = max(0.05, min(cfg.run.max_hours, session_hours - (time.time() - t0) / 3600 - 0.4))
     spec = {"cfg": json.loads(cfg.to_json()), "index": index, "roots": roots or {}, "out_dir": out_dir,
             "resume_dirs": rdirs, "device": device}
@@ -240,9 +247,25 @@ def _eval_rows(manifest_dir: str, roots: dict | None, out_dir: str, roles=("rcal
     return attach_paths(e, roots or {}, os.path.join(out_dir, "eval_offsets.parquet"))
 
 
+def t3_looks(out_dir: str, input_dir: str = "/kaggle/input") -> int:
+    """T3 looks so far: the highest count in this output OR any attached previous NB-9 output.
+    Each Kaggle session starts with an empty /kaggle/working, so a counter kept only there would
+    reset and the 3-look limit could be bypassed by simply re-running the notebook."""
+    paths = [os.path.join(out_dir, "t3_looks.json")] + glob.glob(os.path.join(input_dir, "**", "t3_looks.json"),
+                                                                  recursive=True)
+    n = 0
+    for p in paths:
+        try:
+            n = max(n, int(json.load(open(p))["looks"]))
+        except Exception:  # noqa: BLE001
+            pass
+    return n
+
+
 def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | None = None, roots: dict | None = None,
                  out_dir: str | None = None, report_t3: bool = False, robustness: tuple = (),
-                 pretrained: bool | None = None, max_per_role: int | None = None, log=print) -> dict:
+                 pretrained: bool | None = None, max_per_role: int | None = None, input_dir: str = "/kaggle/input",
+                 log=print) -> dict:
     import threading
 
     import torch
@@ -259,7 +282,7 @@ def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | No
     if not model_paths:
         raise FileNotFoundError("attach a training output with final_ema.pt")
     looks_p = os.path.join(out_dir, "t3_looks.json")
-    looks = json.load(open(looks_p))["looks"] if os.path.exists(looks_p) else 0
+    looks = t3_looks(out_dir, input_dir)
     if report_t3 and looks >= 3:
         raise RuntimeError("T3 has been looked at 3 times: it is no longer a clean hold-out")
     roles = ("rcal", "t2", "t3") if report_t3 else ("rcal", "t2")
@@ -298,6 +321,7 @@ def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | No
         reports["ensemble"] = evaluate_scores(base, ecfg, report_t3=report_t3)
     best = "ensemble" if "ensemble" in scored else names[0]
     sc = scored[best]
+    sc = sc[sc["score"].notna()]           # unreadable images are counted in the report, not audited
     extra = {"nuisance_audit": nuisance_audit(sc[sc.role.isin(["t2", "t3"])]).to_dict("records")}
     for role in ("t2", "t3"):
         d = sc[sc.role == role]

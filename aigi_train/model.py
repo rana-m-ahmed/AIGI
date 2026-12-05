@@ -56,8 +56,11 @@ class LoRALinear(nn.Module):
         return y + d * self.scale
 
 
-def inject_lora(model: nn.Module, cfg: ModelCfg) -> list[str]:
-    blocks = list(model.blocks)
+def inject_lora(model: nn.Module, cfg: ModelCfg, upto: int | None = None) -> list[str]:
+    """upto: index of the deepest block that runs. Blocks after it never execute (the head reads
+    intermediates only), so adapters there would get no gradient and make DDP fail on unused
+    parameters."""
+    blocks = list(model.blocks)[: (upto + 1) if upto is not None else None]
     if cfg.lora_last_n > 0:
         blocks = blocks[-cfg.lora_last_n:]
     names = set(cfg.lora_targets) | ({"fc1", "fc2"} if cfg.lora_mlp else set())
@@ -177,21 +180,32 @@ class Detector(nn.Module):
                                           img_size=cfg.img_size)
         for p in self.backbone.parameters():
             p.requires_grad_(False)
-        if cfg.lora_rank > 0:
-            inject_lora(self.backbone, cfg)
         n = len(self.backbone.blocks)
         self.layers = sorted({(i if i >= 0 else n + i) for i in cfg.head_layers})
+        if not self.layers or self.layers[0] < 0 or self.layers[-1] >= n:
+            raise ValueError(f"head_layers {cfg.head_layers} out of range for {n} blocks")
+        if cfg.lora_rank > 0:
+            inject_lora(self.backbone, cfg, upto=self.layers[-1])
         self.head = TokenAttentionHead(self.backbone.embed_dim, len(self.layers), cfg.head_dim,
                                        cfg.head_heads, cfg.head_dropout)
         pc = self.backbone.pretrained_cfg
         self.register_buffer("mean", torch.tensor(pc.get("mean", (0.5,) * 3)).view(1, 3, 1, 1) * 255, False)
         self.register_buffer("std", torch.tensor(pc.get("std", (0.5,) * 3)).view(1, 3, 1, 1) * 255, False)
         if cfg.grad_checkpointing:
+            try:                     # non-reentrant: frozen-input blocks still backprop into LoRA, and
+                from timm.layers import set_reentrant_ckpt   # Eva's rope kwargs are accepted
+                set_reentrant_ckpt(False)
+            except ImportError:      # older timm: tokens() makes the input require grad instead
+                pass
             self.backbone.set_grad_checkpointing(True)
         set_fp32_level(self.backbone, max(0, cfg.fp32_level))
 
     def tokens(self, x_uint8: torch.Tensor) -> list[torch.Tensor]:
         x = (x_uint8.float() - self.mean) / self.std
+        if self.training and self.cfg.grad_checkpointing and torch.is_grad_enabled():
+            # with reentrant checkpointing (older timm/torch defaults) a block whose inputs do not
+            # require grad is never re-run in backward, silently giving LoRA zero gradients
+            x.requires_grad_(True)
         inter = self.backbone.forward_intermediates(x, indices=self.layers, return_prefix_tokens=True,
                                                     norm=True, output_fmt="NLC", intermediates_only=True)
         return [torch.cat([pre, pat], 1) for pat, pre in inter]
