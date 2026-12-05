@@ -168,8 +168,8 @@ def push(stage: str, *, extra_datasets: tuple = (), log=print, patience_s: float
 
 def attempt_no(stage: str, log=None) -> int:
     """1 + the attempt recorded in an attached `<slug>-partial` / `<kernel>-attempt` dataset of this
-    stage. Only those datasets are read: a recursive scan of every input found a stray
-    chain_state.json on Kaggle and made a first run count as attempt 3."""
+    stage. Only those datasets are read (not a recursive scan of every attached input, which also
+    walked hundreds of thousands of files in the image datasets)."""
     root, n = envmod.KAGGLE_INPUT, 0
     for base in (root, os.path.join(root, "*"), os.path.join(root, "datasets", "*")):
         for suf in ("-partial", "-attempt"):
