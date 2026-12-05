@@ -392,6 +392,22 @@ def test_parts_2_3_end_to_end_cpu(fx, tmp_path):
 
 
 @pytest.mark.slow
+def test_eval_real_captions_never_prompt_a_training_fake(fx):
+    """v2.3: OpenFake fakes come from its reals' captions. T2/R-cal real captions are evaluation
+    prompts: no training fake may use one, and they are in eval_prompt_keys (NB-6 D7)."""
+    pd_ = os.path.join(fx, "out", "aigi-plan-v1")
+    ep = set(pd.read_parquet(os.path.join(pd_, "eval_prompt_keys.parquet")).prompt_key)
+    ev = set()
+    for n in ("openfake_T2_real", "openfake_R_real"):
+        ev |= set(pd.read_parquet(os.path.join(pd_, "plans", f"{n}.parquet")).prompt_key) - {""}
+    assert ev <= ep
+    for n in ("openfake_B_fake", "openfake_civitai_fake", "openfake_B_real", "openfake_A_win"):
+        p = os.path.join(pd_, "plans", f"{n}.parquet")
+        if os.path.exists(p):
+            assert not (set(pd.read_parquet(p).prompt_key) & ev), n
+
+
+@pytest.mark.slow
 def test_training_recovers_from_oom_and_nonfinite(fx, tmp_path):
     if not os.path.exists(os.path.join(fx, "out", "aigi-gen-v1", "gen_index.parquet")):
         _gen(fx)

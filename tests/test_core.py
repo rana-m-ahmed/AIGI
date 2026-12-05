@@ -65,7 +65,10 @@ def test_exif_orientation_applied():
     ex = im.getexif(); ex[0x0112] = 6
     buf = io.BytesIO(); im.save(buf, "JPEG", exif=ex, quality=95)
     arr, info = gates.decode_normalize(buf.getvalue(), gates.GateCfg())
-    assert info.exif_rotated and arr.shape[:2] == (500, 300)
+    # v2.3: the transposed JPEG grid is realigned to phase 0 (stored height 300 -> 300 % 16 = 12 px dropped)
+    assert info.exif_rotated and arr.shape[:2] == (500, 288) and (info.orig_h, info.orig_w) == (500, 300)
+    arr2, _ = gates.decode_normalize(buf.getvalue(), gates.GateCfg(), realign_grid=False)
+    assert arr2.shape[:2] == (500, 300)
 
 
 def test_pixel_gates():

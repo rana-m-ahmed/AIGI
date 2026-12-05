@@ -151,8 +151,13 @@ def build(root: str, port: int) -> dict:
     for k in range(2):
         _write_parquet(os.path.join(of, "core", f"test-{k:05d}-of-00002.parquet"),
                        of_rows(40, train_gens[:3] + test_only, 0.4, "te"), 10)
-    _write_parquet(os.path.join(of, "supplement", "civitai", "2026-11", "train-00000-of-00001.parquet"),
-                   of_rows(40, ["civitai-ponyxl-art", "civitai-dreamshaper"], 0.0, "cv"), 10)
+    # real supplement schema (verified 2026-12-05): model, base_model, model_version_name, free-form
+    # names; one model is a held-out core/test generator spelled differently ("Recraft V3" vs "recraft-v3")
+    cv = of_rows(40, ["PonyXL Art", "DreamShaper", "Recraft V3"], 0.0, "cv")
+    for r in cv:
+        r["base_model"] = {"PonyXL Art": "Pony", "DreamShaper": "SD 1.5", "Recraft V3": "Recraft"}[r["model"]]
+        r["model_version_name"] = "v1"
+    _write_parquet(os.path.join(of, "supplement", "civitai", "2026-11", "train-00000-of-00001.parquet"), cv, 10)
     _write_parquet(os.path.join(of, "reddit", "test-00000-of-00001.parquet"),
                    of_rows(30, ["unknown-reddit"], 0.5, "rd"), 10)
     open(os.path.join(of, "README.md"), "w").write("fixture")
@@ -161,23 +166,25 @@ def build(root: str, port: int) -> dict:
     cfd = os.path.join(hf, "OwensLab", "CommunityForensics-Small")
     # real CF naming: many free-form HF ids with no recognisable family in the name
     cf_gens = ([f"user{i}/sd15-finetune-{i}" for i in range(6)] + [f"artist{i}/onimai-characters-{i}" for i in range(6)]
-               + ["stylegan2-ffhq", "dall-e-3-cf", "pixart-alpha"])
+               + ["stylegan2-ffhq", "dall-e-3-cf", "pixart-alpha", "openai/improved-ddpm-cifar"])
+    arch_of = lambda m: "GAN" if "gan" in m else ("PixDiff" if "ddpm" in m else "LatDiff")  # noqa: E731
     for k in range(3):
         rows = []
         for i in range(70):
             s = nxt()
             real = i % 2 == 0
             if real:
-                src = ["COCO", "FFHQ", "VISION", "LHQ"][i // 2 % 4]
+                # real release: reals name their dataset in model_name; real_source is "N/A"
+                model = ["COCO", "FFHQ", "VISION", "LandscapesHQ"][i // 2 % 4]
                 a = _img(s, int(rng.integers(400, 700)), int(rng.integers(400, 700)), False)
-                data, model = (_enc(a, "PNG") if src == "FFHQ" else _jpeg(a, rng)), "real"
+                data, src = (_enc(a, "PNG") if model == "FFHQ" else _jpeg(a, rng)), "N/A"
             else:
                 # as on the dataset card, fakes ALSO carry real_source (the prompts' real set)
                 src, model = "LAION", cf_gens[(i + k * 7) % len(cf_gens)]
                 a = _img(s, 512, 512, True)
                 data = _enc(a, "PNG")
-            rows.append({"image_data": data, "model_name": model, "label": "0" if real else "1",
-                         "architecture": "real" if real else ("GAN" if "gan" in model else "LatDiff"),
+            rows.append({"image_data": data, "model_name": model, "label": 0 if real else 1,   # int64 on HF
+                         "architecture": "Real" if real else arch_of(model),
                          "subset": "systematic", "real_source": src, "nsfw_flag": bool(i == 13),
                          "format": "png", "resolution": "512"})
         _write_parquet(os.path.join(cfd, "data", f"HFCF_small_{k}.parquet"), rows, 10 ** 6, image_struct=False)
@@ -188,7 +195,10 @@ def build(root: str, port: int) -> dict:
     stage = os.path.join(root, "_dda_stage", "DDA-Training-Set")
     coco = os.path.join(root, "kaggle_input", "coco-2017-dataset", "coco2017", "train2017")
     os.makedirs(os.path.join(stage, "real"), exist_ok=True)
-    os.makedirs(os.path.join(stage, "fake"), exist_ok=True)
+    os.makedirs(os.path.join(stage, "sd2.0"), exist_ok=True)       # real release: real/ + sd2.0/
+    for d_ in ("real", "sd2.0"):                                     # + editor junk in each folder
+        os.makedirs(os.path.join(stage, d_, ".vscode"), exist_ok=True)
+        open(os.path.join(stage, d_, ".vscode", "settings.json"), "w").write("{}")
     os.makedirs(coco, exist_ok=True)
     for i in range(60):
         cid = 100000 + i
@@ -198,7 +208,7 @@ def build(root: str, port: int) -> dict:
         real = np.asarray(Image.open(io.BytesIO(jb)).convert("RGB"))
         Image.fromarray(real).save(os.path.join(stage, "real", f"{cid:012d}.png"))
         rec = np.asarray(Image.fromarray(real).filter(ImageFilter.GaussianBlur(0.6)))
-        Image.fromarray(rec).save(os.path.join(stage, "fake", f"{cid:012d}.png"))
+        Image.fromarray(rec).save(os.path.join(stage, "sd2.0", f"{cid:012d}.png"))
     os.makedirs(dd, exist_ok=True)
     subprocess.check_call(["zip", "-q", "-r", "-s", "2m", os.path.join(dd, "DDA-Training-Set_split.zip"),
                            "DDA-Training-Set"], cwd=os.path.join(root, "_dda_stage"))
@@ -235,16 +245,31 @@ def build(root: str, port: int) -> dict:
     oi = os.path.join(root, "oi", "train")
     os.makedirs(oi, exist_ok=True)
     ids = []
-    for i in range(400):
+    # 340 train IDs: NB-0 excludes the 80 benchmark IDs and sizes the quota by the measured pass
+    # rate (~0.6 here: the watermark gate drops ~40% of fixture images), so 220 was too few.
+    # Images 220+ use their own RNG so the rest of the fixture world is unchanged.
+    n_train = 340
+    for i in range(n_train + 180):
         iid = hashlib.md5(str(i).encode()).hexdigest()[:16]
         ids.append(iid)
         if i < 220:
             a = _img(nxt(), int(rng.integers(500, 768)), int(rng.integers(600, 1024)), False)
             open(os.path.join(oi, f"{iid}.jpg"), "wb").write(_jpeg(a, rng))
+        elif i < n_train:
+            r2 = np.random.default_rng(10 ** 6 + i)
+            a = _img(10 ** 6 + i, int(r2.integers(500, 768)), int(r2.integers(600, 1024)), False)
+            open(os.path.join(oi, f"{iid}.jpg"), "wb").write(_jpeg(a, r2))
     with open(os.path.join(root, "oi", "ids.csv"), "w") as fh:
-        fh.write("ImageID,Subset,OriginalURL,License,Rotation\n")
+        # boxable-list header; quoted titles with commas, "NaN" rotation, no trailing newline (as released)
+        fh.write("ImageID,Subset,OriginalURL,OriginalLandingURL,License,AuthorProfileURL,Author,Title,"
+                 "OriginalSize,OriginalMD5,Thumbnail300KURL,Rotation\n")
+        lines = []
         for i, iid in enumerate(ids):
-            fh.write(f"{iid},{'train' if i < 220 else 'validation'},http://x,cc-by,0\n")
+            rot = "NaN" if i % 3 == 0 else ("0.0" if i % 3 == 1 else "")
+            lines.append(f"{iid},{'train' if i < n_train else 'validation'},http://x,http://y,cc-by,http://a,"
+                         f'"Doe, Jane","A title, with commas",1,md5,http://t,{rot}')
+        lines.append(f"{ids[0]}x,train,http://x,http://y,cc-by,http://a,me,t,1,md5,http://t,90.0")  # rotated
+        fh.write("\n".join(lines))
 
     # ------------------------------------------------ Kaggle-attached folders
     ki = os.path.join(root, "kaggle_input")
@@ -279,13 +304,16 @@ def build(root: str, port: int) -> dict:
         for g in ("flux", "infinity", "janus"):
             for i in range(12):
                 z.writestr(f"EvalGEN/{g}/{i}.jpg", _enc(_img(nxt(), 512, 512, True), "JPEG", quality=96))
+        z.writestr("EvalGEN/janus/.ipynb_checkpoints/0-checkpoint.jpg",                    # as released
+                   _enc(_img(nxt(), 512, 512, True), "JPEG", quality=96))
     an = os.path.join(hf, "Gaffeyzz", "AIGI-Now")
     os.makedirs(an, exist_ok=True)
     with tarfile.open(os.path.join(an, "AIGI-Now.tar.gz"), "w:gz") as t:
-        for lab, gen in (("real", "photos"), ("fake", "gptimage"), ("fake", "seedream")):
+        # real layout: AIGI-Now/<generator>/<subset>/1_fake/*.jpg (reals assumed alike under 0_real)
+        for lab, gen in (("0_real", "real-photos"), ("1_fake", "gptimage"), ("1_fake", "seedream")):
             for i in range(10):
-                b = _jpeg(_img(nxt(), 400, 400, lab == "fake"), rng)
-                ti = tarfile.TarInfo(f"AIGI-Now/{lab}/{gen}/{i}.jpg")
+                b = _jpeg(_img(nxt(), 400, 400, lab == "1_fake"), rng)
+                ti = tarfile.TarInfo(f"AIGI-Now/{gen}/semantic/{lab}/{i}.jpg")
                 ti.size = len(b)
                 t.addfile(ti, io.BytesIO(b))
     ab = os.path.join(hf, "HorizonTEL", "AIGIBench", "test")
