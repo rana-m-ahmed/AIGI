@@ -126,16 +126,26 @@ def extract(model, arrs: list[np.ndarray], dev, batch: int = 64) -> np.ndarray:
     return np.concatenate(out) if out else np.zeros((0, 1), np.float16)
 
 
+def group_split(n: int, test_frac: float, seed: int, groups=None) -> np.ndarray:
+    """Test mask. With groups (group_id per crop) whole images go to one side: several crops of
+    one image on both sides would inflate every probe accuracy."""
+    if groups is None:
+        return np.random.default_rng(seed).random(n) < test_frac
+    import hashlib
+    u = np.array([int.from_bytes(hashlib.blake2b(f"{seed}|{g}".encode(), digest_size=8).digest(), "little") / 2.0 ** 64
+                  for g in groups])
+    return u < test_frac
+
+
 def bias_injection_probe(model, arrs: list[np.ndarray], y: np.ndarray, dev, kinds=("jpeg", "resample"),
-                         seed: int = 0, test_frac: float = 0.3) -> pd.DataFrame:
+                         seed: int = 0, test_frac: float = 0.3, groups=None) -> pd.DataFrame:
     """For each nuisance: train a linear probe on (reals biased) features; test on aligned
     (reals biased), clean (nobody biased) and flipped (fakes biased) held-out crops. Also the
     nuisance-null baseline (train clean, test the same three)."""
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
-    rng = np.random.default_rng(seed)
-    te = rng.random(len(y)) < test_frac
+    te = group_split(len(y), test_frac, seed, groups)
     clean = extract(model, arrs, dev).astype(np.float32)
     rows = []
     for kind in kinds:

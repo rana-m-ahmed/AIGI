@@ -246,13 +246,13 @@ class Detector(nn.Module):
 class EMA:
     """EMA of trainable parameters only (fp32 copies)."""
 
-    def __init__(self, model: Detector, decay: float) -> None:
-        self.decay = decay
+    def __init__(self, model: Detector, decay: float, warmup: int = 10) -> None:
+        self.decay, self.warmup = decay, warmup
         self.shadow = {n: p.detach().float().clone() for n, p in model.named_parameters() if p.requires_grad}
 
     @torch.no_grad()
     def update(self, model: Detector, step: int) -> None:
-        d = min(self.decay, (1 + step) / (10 + step))
+        d = min(self.decay, (1 + step) / (self.warmup + step))
         for n, p in model.named_parameters():
             if n in self.shadow:
                 self.shadow[n].mul_(d).add_(p.detach().float(), alpha=1 - d)

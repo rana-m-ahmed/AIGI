@@ -18,7 +18,7 @@ def save(out_dir: str, step: int, state: dict, keep: int = 2) -> str:
     path = os.path.join(d, f"ckpt-{step:08d}.pt")
     tmp = path + ".tmp"
     torch.save({**state, "step": step, "saved_at": time.time()}, tmp)
-    with open(tmp, "rb") as f:
+    with open(tmp, "ab") as f:      # writable: fsync needs it on Windows
         os.fsync(f.fileno())
     os.replace(tmp, path)
     for old in sorted(glob.glob(os.path.join(d, "ckpt-*.pt")))[:-keep]:

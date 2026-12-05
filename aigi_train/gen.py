@@ -42,8 +42,9 @@ def plan_windows(win: pd.DataFrame, cfg: GenCfg) -> pd.DataFrame:
     vae, mask_box (C only). Deterministic and order-independent."""
     w = win[win["sample"].str.endswith(WIN_SUFFIX)].copy()
     w = w.sort_values("sample").reset_index(drop=True)
-    if cfg.max_windows:
-        w = w.iloc[:cfg.max_windows]
+    if cfg.max_windows:   # hash order, not alphabetical: a subset must not be one source / one prefix
+        o = np.argsort([h64("aigi-gen", "subset", s) for s in w["sample"]], kind="stable")
+        w = w.iloc[np.sort(o[:cfg.max_windows])].reset_index(drop=True)
     w["item_key"] = w["sample"].str[: -len(WIN_SUFFIX)]
     w["gblock"] = w["stratum"].str.split("-").str[0]
     p = np.asarray(cfg.vae_weights, dtype=float)
@@ -87,10 +88,10 @@ def _js(v):
 
 
 def match_jpeg_history(fake: np.ndarray, qf: int, sub, f: float, x0: int, y0: int, trim) -> np.ndarray:
-    """Give the fake window the real's history: JPEG(qf, sub) in the ORIGINAL image's 8x8 grid,
-    then the same Part-1 rescale. The real was: source JPEG -> border trim -> LANCZOS down by f
-    -> window crop at (x0, y0). The fake gets: up by 1/f -> pad to the original MCU phase ->
-    JPEG -> unpad -> LANCZOS down by f (f = 1: no resampling at all)."""
+    """JPEG(qf, sub) in the ORIGINAL image's 8x8/16x16 grid, then the same Part-1 rescale: up by
+    1/f -> pad to the original MCU phase -> JPEG -> unpad -> LANCZOS down by f (f = 1: no
+    resampling). The up/down round trip itself low-passes, so finish_pair applies this to BOTH
+    members of a pair, never to the fake alone."""
     from aigi_ingest.transforms import jpeg_reencode
     h, w = fake.shape[:2]
     t, l = (int(trim[0]), int(trim[2])) if trim else (0, 0)
@@ -191,31 +192,45 @@ def gen_batches(plan: pd.DataFrame, bank: VAEBank, cfg: GenCfg, *, done: set, dd
                 recon[i] = r
         items = []
         for i, r in enumerate(part.itertuples(index=False)):
-            real = arrs[i]
-            meta = {"source": "gen", "path": r.sample, "label": "pair", "block": r.gblock, "role": "train",
-                    "stratum": f"{r.gblock}-pair-gen", "gen": vae_short(r.vae), "family": f"vae:{vae_short(r.vae)}",
-                    "base": None, "vae": r.vae, "pair_id": r.key, "prescaled": True,
-                    "window_scale_factor": float(r.scale_factor) if pd.notna(r.scale_factor) else 1.0,
-                    "window_of": r.item_key}
-            qf, sub = _js(getattr(r, "qf", None)), _js(getattr(r, "subsampling", None))   # manifest may hold "85"
-            qf = None if qf is None else int(qf)
-            sub = None if sub is None else int(sub)
-            meta.update(window_fmt=getattr(r, "fmt", None), window_qf=qf, window_sub=sub)
-            fake = recon[i]
-            if r.gblock == "C":
-                box = mask_box(r.key, real.shape[0], real.shape[1], cfg)
-                fake = composite(real, fake, box, cfg.feather)
-                meta["mask_box"] = box
-            p = dda_p if r.gblock == "A" else 1.0
-            if qf is not None and _rng(r.key, "jpeg").random() < p:
-                wb = _js(getattr(r, "window_box", None)) or [0, 0, 0, 0]
-                fake = match_jpeg_history(fake, qf, sub, meta["window_scale_factor"], int(wb[0]), int(wb[1]),
-                                          _js(getattr(r, "border_trim", None)))
-                meta.update(pre_applied_qf=qf, pre_applied_sub=sub)
-            items.append({"key": r.key, "kind": "pair", "raw_real": raws[i], "raw_fake": png_bytes(fake),
-                          "meta": meta})
+            items.append(finish_pair(r, arrs[i], raws[i], recon[i], cfg, dda_p))
         n_done += len(items)
         if (c0 // chunk) % 10 == 0:
             log(f"  gen {n_done} windows, {n_done / max(time.time() - t0, 1e-6):.1f}/s")
         yield Batch(bkey, items)
     pool.shutdown()
+
+
+def finish_pair(r, real: np.ndarray, raw_real: bytes, recon: np.ndarray, cfg: GenCfg, dda_p: float) -> dict:
+    """One planned window row `r` + its reconstruction -> a Part-1 `pair` item. Block C pastes the
+    reconstruction into a feathered box; then (DDA rule: A with probability dda_p, C always, drawn
+    from the pair key only) BOTH members get the identical JPEG-history chain. With an identity
+    autoencoder the two members are pixel-identical, whatever the branch (tested)."""
+    meta = {"source": "gen", "path": r.sample, "label": "pair", "block": r.gblock, "role": "train",
+            "stratum": f"{r.gblock}-pair-gen", "gen": vae_short(r.vae), "family": f"vae:{vae_short(r.vae)}",
+            "base": None, "vae": r.vae, "pair_id": r.key, "prescaled": True,
+            "window_scale_factor": float(r.scale_factor) if pd.notna(r.scale_factor) else 1.0,
+            "window_of": r.item_key}
+    qf, sub = _js(getattr(r, "qf", None)), _js(getattr(r, "subsampling", None))   # manifest may hold "85"
+    qf = None if qf is None else int(qf)
+    sub = None if sub is None else int(sub)
+    meta.update(window_fmt=getattr(r, "fmt", None), window_qf=qf, window_sub=sub)
+    fake = recon
+    if r.gblock == "C":
+        box = mask_box(r.key, real.shape[0], real.shape[1], cfg)
+        fake = composite(real, fake, box, cfg.feather)
+        meta["mask_box"] = box
+    p = dda_p if r.gblock == "A" else 1.0
+    if qf is not None and _rng(r.key, "jpeg").random() < p:
+        wb = _js(getattr(r, "window_box", None)) or [0, 0, 0, 0]
+        args = (qf, sub, meta["window_scale_factor"], int(wb[0]), int(wb[1]),
+                _js(getattr(r, "border_trim", None)))
+        # BOTH members get the identical chain (up 1/f -> JPEG in the original MCU phase -> down f).
+        # Applying it to the fake alone low-passes only the fake when f < 1 (an extra resample round
+        # trip) = a label-correlated blur shortcut. For the real, the re-encode is at its own QF in
+        # its own grid (near-idempotent); in C pairs pixels outside the edited box stay identical.
+        fake = match_jpeg_history(fake, *args)
+        raw_real = png_bytes(match_jpeg_history(real, *args))
+        from aigi_ingest.transforms import effective_sub
+        meta.update(pre_applied_qf=qf, pre_applied_sub=effective_sub(sub), pre_applied_both=True)
+    return {"key": r.key, "kind": "pair", "raw_real": raw_real, "raw_fake": png_bytes(fake), "meta": meta}
+
