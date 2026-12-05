@@ -73,7 +73,9 @@ class Endpoints:
     hf_fs_root: str = ""                                  # "" -> HfFileSystem; else local root
     hf_http: str = "https://huggingface.co"
     openimages_img: str = "https://open-images-dataset.s3.amazonaws.com/train/{id}.jpg"
-    openimages_ids: str = "https://storage.googleapis.com/openimages/2018_04/image_ids_and_rotation.csv"
+    # the S3 bucket serves the "boxable" train subset only: IDs from image_ids_and_rotation.csv 404 for
+    # ~60 % of train rows (verified 2026-12-05); the boxable list (same header) resolved 28/28
+    openimages_ids: str = "https://storage.googleapis.com/openimages/2018_04/train/train-images-boxable-with-rotation.csv"
     bfree_index: str = "https://www.grip.unina.it/download/prog/B-Free/training_data/"
     kaggle_input: str = KAGGLE_INPUT
     extra: dict = field(default_factory=dict)

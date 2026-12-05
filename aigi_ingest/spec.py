@@ -8,6 +8,9 @@ import copy
 SPEC: dict = {
     "plan_dataset": "aigi-plan-v1",
     "pass_rate_default": 0.85,
+    "pass_rate_assumed": 0.9,              # sources NB-0 does not benchmark (GenImage, DDA, B-Free)
+    "bench_n": {"openfake-real": 120, "openfake-fake": 60, "cf-real": 80, "cf-fake": 60,
+                "openimages": 80, "wikiart": 60, "bfree-real": 60},   # NB-0 survey/benchmark sizes
     "allow_no_watermark_model": False,     # True only if you accept stock watermarks on reals
     "overproduce": 1.10,
     "openfake": {
@@ -19,6 +22,8 @@ SPEC: dict = {
         "train_index_frac": 0.15,
         "civitai_index_frac": 0.30,
         "civitai_gen_cols": ["model", "base_model"],   # supplement schema differs from core: first present wins
+        "cap_gen_min": 30,                     # B-fake per-generator cap floor (cap = max(this, 2 * need / n_gen))
+        "civitai_cap_gen": 200,                # Civitai per-model cap
         "cols": {"img": "image", "gen": "model", "label": "label", "sha": "image_sha256",
                  "prompt": "prompt", "date": "release_date"},
         "real_label": "real",
@@ -41,7 +46,8 @@ SPEC: dict = {
     },
     "openimages": {
         "quota": {"B-real": 20000, "A-win": 8000, "C-win": 2500, "R-social": 1000},
-        "id_hash_frac": 0.03,             # share of the train ID list sampled (deterministic)
+        "id_hash_frac": 0.06,             # share of the (boxable) train ID list sampled (deterministic);
+                                          # 1.74M x 0.06 ~ 105K before rotation drops vs ~41K needed
     },
     "wikiart": {"slug": "wikiart", "quota": {"B-real": 5000, "R-real": 1000},
                 "glob": "**/*.jpg"},
@@ -60,7 +66,7 @@ SPEC: dict = {
             "parts": [f"DDA-Training-Set_split.z{i:02d}" for i in range(1, 11)] + ["DDA-Training-Set_split.zip"],
             "total_pairs_hint": 118000,
             "real_regex": r"(?:^|/)(real|0_real|coco)(?:/|$)",
-            "fake_regex": r"(?:^|/)(fake|1_fake|recon|rec)(?:/|$)",
+            "fake_regex": r"(?:^|/)(fake|1_fake|recon|rec|sd2\.0)(?:/|$)",   # release: real/ + sd2.0/ (verified)
             "quota": {"A-pair": 25000}},
     "bfree": {"real_zip_regex": r"real", "origbg_regex": r"orig_?bg",
               "mask_zip_regex": r"mask", "skip_zip_regex": r"^$",
@@ -68,8 +74,11 @@ SPEC: dict = {
     "eval": {
         "evalgen": {"repo": "Junwei-Xi/EvalGEN", "file": "EvalGEN.zip", "seen_family_regex": "flux",
                     "real_q": 96},
-        "aigi_now": {"repo": "Gaffeyzz/AIGI-Now", "file": "AIGI-Now.tar.gz"},
-        "aigibench": {"repo": "HorizonTEL/AIGIBench", "files": ["test/SocialRF.zip", "test/CommunityAI.zip"]},
+        "aigi_now": {"repo": "Gaffeyzz/AIGI-Now", "file": "AIGI-Now.tar.gz",
+                     "real_regex": r"(?:^|/)(real|0_real)(?:/|$)", "fake_regex": r"(?:^|/)(fake|1_fake|ai)(?:/|$)",
+                     "per_gen_cap": 3000},
+        "aigibench": {"repo": "HorizonTEL/AIGIBench", "files": ["test/SocialRF.zip", "test/CommunityAI.zip"],
+                      "real_regex": r"(?:^|/)(0_real|real)(?:/|$)", "fake_regex": r"(?:^|/)(1_fake|fake)(?:/|$)"},
         "local_sets": {   # Kaggle datasets you attach (slug -> label rules)
             "chameleon": {"real_regex": r"(?:^|/)(0_real|real)(?:/|$)", "fake_regex": r"(?:^|/)(1_fake|fake|ai)(?:/|$)"},
             "wildrf": {"real_regex": r"(?:^|/)(0_real|real)(?:/|$)", "fake_regex": r"(?:^|/)(1_fake|fake)(?:/|$)"},

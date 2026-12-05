@@ -57,8 +57,12 @@ def stream(url: str, sess: requests.Session, *, chunk: int = 8 << 20, retries: i
                     raise FileNotFoundError(f"{r.status_code} {url}")
                 if r.status_code == 429 or r.status_code >= 500:
                     raise requests.ConnectionError(f"HTTP {r.status_code}")
+                if got and r.status_code == 416 and total is not None and got >= total:
+                    return                                   # resumed exactly at the end
                 if got and r.status_code != 206:
                     raise IOError(f"server ignored Range on resume: {url}")
+                if r.status_code not in (200, 206):        # 401 (token), 400, 416 ...: an error page
+                    raise IOError(f"HTTP {r.status_code} for {url}")     # is never file data
                 if total is None:
                     cl = r.headers.get("Content-Length")
                     total = int(cl) if cl is not None and r.status_code == 200 else None

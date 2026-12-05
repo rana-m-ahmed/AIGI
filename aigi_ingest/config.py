@@ -16,6 +16,11 @@ class GateCfg:
     max_aspect: float = 3.0        # gate 7
     border_frac: float = 0.03      # gate 8: trim a constant border thicker than this share of a side
     border_tol: int = 6            # gate 8: max-min per row/col (0-255) still counted as "constant"
+    grid_align: int = 16           # top/left trims (borders, EXIF realignment) are rounded UP to this
+                                   # (the 4:2:0 JPEG MCU): a real's source JPEG grid then stays at phase 0
+                                   # of the 8-aligned crops, exactly like a JPEG-matched fake's
+    drop_lossy_nonjpeg: bool = True  # lossy WebP/AVIF/HEIC/GIF: no JPEG history to match, codec traces
+                                     # of their own -> dropped from training kinds (label-blind)
     blank_std: float = 5.0         # gate 9
     top2_frac: float = 0.90        # gate 9
     flat_block_frac: float = 0.60  # gate 9b: share of near-constant 8x8 blocks above this = graphic/text/screenshot
@@ -72,6 +77,13 @@ class RunCfg:
     prefetch_batches: int = 4
     inflight_per_worker: int = 24
     seed: int = 20261204
+    max_error_rate: float = 0.2       # breaker: processing errors (bugs) / items seen
+    max_fetch_error_rate: float = 0.5 # breaker: fetch failures / items seen (dead URL, revoked token, 403s)
+    min_items_for_breaker: int = 200
+    batch_timeout_s: float = 1800.0   # oldest in-flight batch not done after this: a worker hung -> stop
+    scratch_gb_pairs: float = 20.0    # NB-4: DDA split-zip spool + B-Free members (0 in the fixture world)
+    scratch_gb_eval: float = 30.0     # NB-5: largest eval group before it is published (0 in the fixture world)
+                                      # (the run resumes from the last committed shard)
 
 
 @dataclass
