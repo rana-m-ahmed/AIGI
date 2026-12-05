@@ -469,3 +469,30 @@ def test_scratch_requirement_from_config_and_waived_in_fixture_world():
     assert scratch_need(SimpleNamespace(fixture=False), cfg, "pairs") == cfg.run.scratch_gb_pairs == 20.0
     assert scratch_need(SimpleNamespace(fixture=False), cfg, "eval") == cfg.run.scratch_gb_eval == 30.0
     assert scratch_need(SimpleNamespace(fixture=True), cfg, "pairs") == 0.0
+
+
+def test_t3_local_eval_group_required_only_when_a_local_set_is_attached(tmp_path):
+    from types import SimpleNamespace
+    from aigi_ingest.jobs import expected_eval_groups
+    from aigi_ingest.spec import spec
+    S = spec()
+    env = SimpleNamespace(endpoints=SimpleNamespace(kaggle_input=str(tmp_path)))
+    assert expected_eval_groups(env, S) == ["t2", "t3-openfake", "t3-bench"]
+    (tmp_path / "datasets" / "someone" / "wildrf").mkdir(parents=True)     # newer mount layout
+    assert expected_eval_groups(env, S)[-1] == "t3-local"
+
+
+def test_auto_review_conservative_never_trains_a_flagged_generator(tmp_path):
+    from aigi_ingest.jobs import auto_review_conservative
+    from aigi_ingest.planning import load_reviewed_table
+    d = pd.DataFrame({"source": ["openfake"] * 4, "gen": ["sdxl", "Recraft V3", "odd-thing", "None"],
+                      "family": ["sd", "recraft", "", "x"], "base": ["sdxl", "None", "", ""],
+                      "vae": ["sdxl", "", "", ""], "role": ["train", "t3", "train", "train"],
+                      "needs_review": ["False", "True", "True", "False"], "reviewed": ["False"] * 4,
+                      "note": ["", "t3 overlap", "", ""]})
+    d.to_csv(tmp_path / "draft.csv", index=False)
+    excl = auto_review_conservative(str(tmp_path / "draft.csv"), str(tmp_path / "rev.csv"))
+    assert excl["gen"].tolist() == ["odd-thing"]
+    t = load_reviewed_table(str(tmp_path / "rev.csv"))                 # passes validation
+    roles = dict(zip(t["gen"], t["role"]))
+    assert roles == {"sdxl": "train", "Recraft V3": "t3", "odd-thing": "excluded", "None": "train"}

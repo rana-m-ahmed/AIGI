@@ -108,6 +108,21 @@ def approve_unflagged(draft_csv: str, out_csv: str) -> pd.DataFrame:
     return d[d["needs_review"].astype(bool)]
 
 
+def auto_review_conservative(draft_csv: str, out_csv: str) -> pd.DataFrame:
+    """Unattended review (overnight chain): rule-matched rows are accepted as drafted; every row
+    flagged needs_review that would TRAIN is excluded instead (never trained on, never evaluated),
+    flagged t2/t3 rows stay held out. Cannot leak a held-out generator into training; costs only
+    training diversity. Returns the rows it excluded (review them later)."""
+    d = pd.read_csv(draft_csv, dtype=str, keep_default_na=False)
+    flagged = d["needs_review"].str.lower().isin(["true", "1", "yes"])
+    to_excl = flagged & (d["role"] == "train")
+    d.loc[to_excl, "role"] = "excluded"
+    d.loc[to_excl, "note"] = (d.loc[to_excl, "note"] + "; " if "note" in d else "") + "auto-excluded (flagged)"
+    d["reviewed"] = "True"
+    d.to_csv(out_csv, index=False)
+    return d[to_excl]
+
+
 # =============================================================================== NB-0
 
 def _of_norm(df: pd.DataFrame, cols: dict, source: str) -> pd.DataFrame:
@@ -1342,6 +1357,16 @@ def _eval_group_done(env: envmod.Env, g: str, slug_g: str, plan_id: str) -> str 
 
 # =============================================================================== NB-6
 
+def expected_eval_groups(env: envmod.Env, S: dict) -> list[str]:
+    """Eval groups NB-6 must see for D7. t2/t3-openfake/t3-bench always exist (built from HF);
+    t3-local exists only when local evaluation sets are available, so it is required only when one
+    of SPEC.eval.local_sets is attached here too (a user without local sets must still pass D7)."""
+    groups = ["t2", "t3-openfake", "t3-bench"]
+    if any(_find_input(env, s, required=False) for s in S["eval"]["local_sets"]):
+        groups.append("t3-local")
+    return groups
+
+
 def nb6_merge(*, inputs: dict[str, str] | None = None, plan_dir=None, out_dir=None, log: Log = print,
               publish=True, integrity_frac: float = 1.0, eval_integrity_frac: float = 0.1,
               probe_per_block: int = 6000) -> dict:
@@ -1352,7 +1377,7 @@ def nb6_merge(*, inputs: dict[str, str] | None = None, plan_dir=None, out_dir=No
     if inputs is None:
         inputs = {s: _find_input(env, s) for s in
                   ("aigi-src-openfake", "aigi-src-cf", "aigi-src-reals", "aigi-src-pairs")}
-        for g in ("t2", "t3-openfake", "t3-bench", "t3-local"):
+        for g in expected_eval_groups(env, S):
             p = _find_input(env, f"aigi-eval-v1-{g}", required=False)
             if p:
                 inputs[f"aigi-eval-v1-{g}"] = p
