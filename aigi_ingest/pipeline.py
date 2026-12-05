@@ -41,9 +41,12 @@ def n_workers(cfg: Config) -> int:
 
 def run(batches: Iterator[Batch], writer: ShardWriter, cfg: Config, *,
         log: Callable[[str], None] = print, log_every_s: float = 30.0,
-        max_error_rate: float = 0.2, min_items_for_breaker: int = 200) -> dict:
+        max_error_rate: float | None = None, min_items_for_breaker: int | None = None,
+        deadline: float | None = None) -> dict:
+    max_error_rate = cfg.run.max_error_rate if max_error_rate is None else max_error_rate
+    min_items_for_breaker = cfg.run.min_items_for_breaker if min_items_for_breaker is None else min_items_for_breaker
     t_start = time.time()
-    deadline = t_start + cfg.run.max_hours * 3600
+    deadline = min(t_start + cfg.run.max_hours * 3600, deadline or float("inf"))   # session-wide if given
     nw = n_workers(cfg)
     ctx = mp.get_context("forkserver" if sys.platform.startswith("linux") else "spawn")
     pool = ProcessPoolExecutor(max_workers=nw, mp_context=ctx, initializer=init_worker,
@@ -96,14 +99,16 @@ def run(batches: Iterator[Batch], writer: ShardWriter, cfg: Config, *,
                 if isinstance(obj, BaseException):
                     raise obj
                 futs = [pool.submit(run_item, it) for it in obj.items]
-                inflight.append((obj.key, futs))
+                inflight.append((obj.key, futs, time.time()))
                 n_inflight += len(futs)
             # drain completed batches in order
             while inflight and all(f.done() for f in inflight[0][1]):
-                key, futs = inflight.popleft()
+                key, futs, _t = inflight.popleft()
                 for f in futs:
                     res = f.result()
                     stats[res.status] += 1
+                    if res.status == "drop" and res.reason.startswith("fetch"):
+                        stats["fetch_fail"] += 1
                     stats["ms_total"] += int(res.ms)
                     writer.add(res)
                 writer.end_batch(key)
@@ -112,6 +117,13 @@ def run(batches: Iterator[Batch], writer: ShardWriter, cfg: Config, *,
             if seen >= min_items_for_breaker and stats["error"] / seen > max_error_rate:
                 raise RuntimeError(f"error rate {stats['error']}/{seen} above {max_error_rate:.0%}: "
                                    "systematic bug or bad source; see the drops parquet tracebacks")
+            if seen >= min_items_for_breaker and stats["fetch_fail"] / seen > cfg.run.max_fetch_error_rate:
+                raise RuntimeError(f"fetch failures {stats['fetch_fail']}/{seen} above "
+                                   f"{cfg.run.max_fetch_error_rate:.0%}: source unreachable or token/URL "
+                                   "invalid (see drops parquet 'reason')")
+            if inflight and time.time() - inflight[0][2] > cfg.run.batch_timeout_s:
+                raise RuntimeError(f"batch {inflight[0][0]} not finished after {cfg.run.batch_timeout_s:.0f}s: "
+                                   "a worker hung; re-run to resume from the last committed shard")
             if time.time() > deadline and not timed_out:
                 timed_out = True
                 stop_flag.set()

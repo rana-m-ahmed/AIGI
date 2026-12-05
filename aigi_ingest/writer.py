@@ -115,6 +115,17 @@ class ShardWriter:
         self._drop_rows: list[dict] = []
         self._batches: list[str] = []
         self._bytes = 0
+        self._reset_pending()
+
+    def _reset_pending(self) -> None:
+        """Outputs of the batch being drained. They reach the tar only in end_batch: a batch cut
+        short by an exception is never committed (its key is not logged, so resume redoes it, and
+        a half-committed batch would come back as duplicate samples)."""
+        self._p_files: list[tuple[str, bytes]] = []
+        self._p_rows: list[dict] = []
+        self._p_drops: list[dict] = []
+        self._p_counts: Counter = Counter()
+        self._p_dropc: Counter = Counter()
 
     # ------------------------------------------------------------ API
     def full(self, stratum: str) -> bool:
@@ -146,30 +157,37 @@ class ShardWriter:
                     self.sha_seen[h["sha"]] = group
                     self.pindex.add(int(h["phash"]), group)
         self.counts[stratum] += 1
+        self._p_counts[stratum] += 1
         keep_meta = {k: v for k, v in m.items() if k != "traceback"}
         for o in res.outputs:
             name = f"{res.key}.{o.name}.{o.ext}"
-            ti = tarfile.TarInfo(name)
-            ti.size, ti.mtime, ti.mode = len(o.data), 0, 0o644
-            self._tar.addfile(ti, io.BytesIO(o.data))
-            self._bytes += len(o.data) + 1024
+            self._p_files.append((name, o.data))
             row = {**keep_meta, **o.meta}
             row.update({"sample": name, "item_key": res.key, "group_id": group, "stratum": stratum,
                         "shard": os.path.basename(self._tar_path), "nbytes": len(o.data),
                         "out_sha": hashlib.sha256(o.data).hexdigest(),
                         "code_version": self.code_version})
-            self._rows.append(row)
+            self._p_rows.append(row)
 
     def _drop(self, res: Result, reason: str, match: str = "") -> None:
         short = reason.split(":")[0] if reason.startswith("error") else reason
         self.drops[short] += 1
+        self._p_dropc[short] += 1
         m = res.item_meta
-        self._drop_rows.append({"item_key": res.key, "reason": reason, "match": match,
+        self._p_drops.append({"item_key": res.key, "reason": reason, "match": match,
                                 "source": m.get("source"), "label": m.get("label"),
                                 "stratum": m.get("stratum"), "gen": m.get("gen"),
                                 "traceback": m.get("traceback", "")})
 
     def end_batch(self, batch_key: str) -> None:
+        for name, data in self._p_files:
+            ti = tarfile.TarInfo(name)
+            ti.size, ti.mtime, ti.mode = len(data), 0, 0o644
+            self._tar.addfile(ti, io.BytesIO(data))
+            self._bytes += len(data) + 1024
+        self._rows.extend(self._p_rows)
+        self._drop_rows.extend(self._p_drops)
+        self._reset_pending()
         self._batches.append(batch_key)
         if self._bytes >= self.shard_bytes:
             self._commit()
@@ -177,6 +195,8 @@ class ShardWriter:
 
     def _commit(self) -> None:
         self._tar.close()
+        with open(self._tar_tmp, "ab") as f:          # data durable before the rename + resume log (writable: Windows)
+            os.fsync(f.fileno())
         base = os.path.join(self.out_dir, f"{self.prefix}-{self.shard_idx:05d}")
         if self._rows:
             df = pd.DataFrame(self._rows)
@@ -203,6 +223,11 @@ class ShardWriter:
         self.shard_idx += 1
 
     def close(self, complete: bool) -> dict:
+        # an unfinished batch (exception mid-drain) is discarded, not committed: resume redoes it
+        self.counts.subtract(self._p_counts)
+        self.drops.subtract(self._p_dropc)
+        self.counts, self.drops = +self.counts, +self.drops
+        self._reset_pending()
         if self._batches or self._rows or self._drop_rows:
             self._commit()
         else:
