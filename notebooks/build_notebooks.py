@@ -376,8 +376,9 @@ try:
 except Exception as e:
     out = {"complete": False, "error": f"{type(e).__name__}: {str(e)[:400]}"}
     LOG(f"!! NB-0 failed: {out['error']}")
-print(chain.advance("nb0_plan", out, log=LOG))
-assert out["complete"], out'''
+_adv = chain.advance("nb0_plan", out, log=LOG)
+print(_adv)
+assert out["complete"] or _adv["pushed"], out      # a stage that re-pushed itself is not a failure'''
 
 
 def chain_ingest(fn: str) -> str:
@@ -390,8 +391,9 @@ try:
 except Exception as e:
     out = {{"complete": False, "error": f"{{type(e).__name__}}: {{str(e)[:400]}}"}}
     LOG(f"!! {fn} failed: {{out['error']}}")
-print(chain.advance("{fn}", out, log=LOG))
-assert out["complete"], out'''
+_adv = chain.advance("{fn}", out, log=LOG)
+print(_adv)
+assert out["complete"] or _adv["pushed"], out      # a stage that re-pushed itself is not a failure'''
 
 
 CHAIN_NB6 = '''from aigi_ingest import chain

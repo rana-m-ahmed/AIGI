@@ -1447,6 +1447,10 @@ def nb6_merge(*, inputs: dict[str, str] | None = None, plan_dir=None, out_dir=No
     priority = ["dda", "bfree", "openfake", "openfake-civitai", "cf", "genimage", "openimages", "wikiart"]
     train, dd_drops = merge.global_dedup(train, evals, priority=priority, max_dist=cfg.gate.phash_ham)
     quotas = _quotas(S)
+    ovq = {k: v for k, v in make_spec()["d1_quota_overrides"].items() if k in quotas and v < quotas[k]}
+    if ovq:
+        log(f"  D1 quota overrides (pool of the frozen plan was smaller than its target): {ovq}")
+        quotas = {**quotas, **ovq}
     train, short = merge.trim_to_quota(train, quotas)
     log(f"after dedup + trim: {train.group_id.nunique():,} groups, {len(train):,} files; "
         f"dedup drops {dd_drops.reason.value_counts().to_dict() if len(dd_drops) else {}}")
@@ -1457,7 +1461,7 @@ def nb6_merge(*, inputs: dict[str, str] | None = None, plan_dir=None, out_dir=No
     ok1 = all(v["have"] >= 0.95 * v["quota"] for v in d1.values())
     blk = train[train["sample"].str.contains(r"\.c\d+(?:\.(?:real|fake))?\.webp$")]
     bal = blk.groupby(["block", "label"]).size().unstack(fill_value=0)
-    gates.append(merge.Gate("D1 counts", ok1, True, {"strata": d1, "short": short,
+    gates.append(merge.Gate("D1 counts", ok1, True, {"strata": d1, "short": short, "quota_overrides": ovq,
                                                      "crops_by_block_label": bal.to_dict()}))
     fk = train[(train.label == "fake") & (~train.role.isin(["gen-input"]))].drop_duplicates("group_id")
     per_gen = fk.groupby("gen").size()

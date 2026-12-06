@@ -83,6 +83,9 @@ def main() -> None:
     ap.add_argument("--key-var", default="KAGGLE_KEY", help=".env variable holding that account's API token")
     ap.add_argument("--env-file", default=os.path.join(ROOT, ".env"))
     ap.add_argument("--dry-run", action="store_true", help="build everything locally, upload nothing")
+    ap.add_argument("--code-only", action="store_true",
+                    help="only version aigi-code (new wheel + notebooks); no creds upload, no NB-0 push. "
+                         "Stages that have not started yet pick it up; running ones keep what they mounted")
     ap.add_argument("--attach", nargs="*", default=[],
                     help="extra datasets for NB-0, e.g. <user>/aigi-plan-v1-partial (indices of a failed run)")
     a = ap.parse_args()
@@ -120,8 +123,9 @@ def main() -> None:
         print("  wheel:", [f for f in os.listdir(code) if f.endswith(".whl")], "| stages:", stages)
 
         os.makedirs(creds)
-        with open(os.path.join(creds, "creds.json"), "w") as f:
-            json.dump({"KAGGLE_USERNAME": a.user, "KAGGLE_API_TOKEN": E[a.key_var], "HF_TOKEN": E["HF_TOKEN"]}, f)
+        if not a.code_only:
+            with open(os.path.join(creds, "creds.json"), "w") as f:
+                json.dump({"KAGGLE_USERNAME": a.user, "KAGGLE_API_TOKEN": E[a.key_var], "HF_TOKEN": E["HF_TOKEN"]}, f)
 
         from aigi_ingest import chain
         os.makedirs(push_dir)
@@ -134,6 +138,10 @@ def main() -> None:
             return
         print("== private datasets")
         publish(k, code, f"{a.user}/{chain.CODE_DS}", "aigi-code")
+        if a.code_only:
+            wait_ready(k, [f"{a.user}/{chain.CODE_DS}"])
+            print("code updated; nothing pushed")
+            return
         publish(k, creds, f"{a.user}/{chain.CREDS_DS}", "aigi-creds")
         wait_ready(k, [f"{a.user}/{chain.CODE_DS}", f"{a.user}/{chain.CREDS_DS}"])
         print("== push NB-0")

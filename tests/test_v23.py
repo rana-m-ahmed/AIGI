@@ -570,3 +570,13 @@ def test_zip_directory_reads_members_by_offset_including_zip64(tmp_path):
     assert sources.read_zip_member(opener, 1, ents["set/real/1.png"]) == b"R" * 1000
     assert sources.read_zip_member(opener, 1, ents["set/sd2.0/1.png"]) == b"F" * 5000
     assert sources.read_zip_member(opener, 1, ents["set/sd2.0/2.png"]) == b"G" * 300
+
+
+def test_d1_override_lowers_only_listed_strata_and_never_raises_a_target():
+    from aigi_ingest.jobs import _quotas
+    from aigi_ingest.spec import spec
+    S = spec()
+    q = _quotas(S)
+    ov = {k: v for k, v in S["d1_quota_overrides"].items() if k in q and v < q[k]}
+    assert ov == {"B-fake-civitai": 800} and q["B-fake-civitai"] == 3000
+    assert all(v < q[k] for k, v in ov.items())
