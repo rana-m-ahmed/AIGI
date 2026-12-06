@@ -206,8 +206,25 @@ def wait_reachable(urls: list[str], *, hours: float, poll_s: float, log=print) -
         _sleep(poll_s)
 
 
+_TRANSIENT = ("connectionerror", "timeout", "timed out", "remotedisconnected", "chunkedencoding",
+              "incompleteread", "brokenpipe", "connection reset", "connection aborted", "http 5", "http 429",
+              "not finished after", "fetch failures", "temporary failure", "protocolerror", "sslerror",
+              "maxretryerror", "unreachable", "429", "503", "502")
+
+
+def is_transient(error: str | None) -> bool:
+    """Worth another session? An incomplete run without an error (watchdog) or a network-type error
+    is; a deterministic one (HTTP 401/403/404, KeyError, ValueError, ...) repeats identically: the
+    first launch retried an HTTP 401 three times, ~5 h each."""
+    return not error or any(t in error.lower() for t in _TRANSIENT)
+
+
 def _partial_dirs(stage: str) -> list[tuple[str, str]]:
-    """(local output dir, slug) of an ingest stage's committed output, wherever _out_dir put it."""
+    """(local output dir, slug) of a stage's committed output, wherever _out_dir put it. NB-0: its
+    plan dir once it holds indices (NB-0's `cached` reuses them from /kaggle/input on the retry)."""
+    if stage == "nb0_plan":
+        d = os.path.join(envmod.KAGGLE_WORKING, "aigi-plan-v1")
+        return [(d, "aigi-plan-v1")] if glob.glob(os.path.join(d, "idx_*.parquet")) else []
     out = []
     for slug in STAGES[stage]["outputs"]:
         for base in (envmod.KAGGLE_WORKING, "/kaggle/tmp", "/kaggle/temp", "/tmp"):
@@ -244,8 +261,10 @@ def advance(stage: str, res: dict, *, log=print) -> dict:
         if stage in FEEDS_NB6 and maybe_push_nb6(log=log):
             pushed.append("nb6_merge")
         return {"pushed": pushed, **state}
-    if res.get("no_retry") or attempt >= MAX_ATTEMPTS:   # no_retry: a deterministic failure (NB-6 gates)
-        log(f"[chain] {stage} incomplete after {attempt} attempt(s): chain STOPS here (see the log)")
+    if res.get("no_retry") or not is_transient(res.get("error")) or attempt >= MAX_ATTEMPTS:
+        why = "deterministic error, a retry would repeat it" if res.get("error") and not is_transient(res.get("error")) \
+            else f"{attempt} attempt(s)"
+        log(f"[chain] {stage} incomplete ({why}): chain STOPS here (see the log)")
         return {"pushed": pushed, **state}
     extra = []
     for d, slug in _partial_dirs(stage):

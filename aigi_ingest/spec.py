@@ -9,6 +9,7 @@ SPEC: dict = {
     "plan_dataset": "aigi-plan-v1",
     "pass_rate_default": 0.85,
     "pass_rate_assumed": 0.9,              # sources NB-0 does not benchmark (GenImage, DDA, B-Free)
+    "bench_max_rg": 8,                     # NB-0 survey: row groups read per source (cost vs diversity)
     "bench_n": {"openfake-real": 120, "openfake-fake": 60, "cf-real": 80, "cf-fake": 60,
                 "openimages": 80, "wikiart": 60, "bfree-real": 60},   # NB-0 survey/benchmark sizes
     "allow_no_watermark_model": False,     # True only if you accept stock watermarks on reals

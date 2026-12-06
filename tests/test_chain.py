@@ -197,3 +197,21 @@ def test_wait_reachable_polls_until_up_or_gives_up(monkeypatch):
     assert calls == [0.0, 1800.0, 3600.0]
     clock[0] = -10 ** 6                                                      # down for the whole window
     assert chain.wait_reachable(["http://x"], hours=1, poll_s=1800, log=lambda *a: None) is False
+
+
+def test_deterministic_errors_stop_the_chain_transient_ones_retry(fake_kaggle, tmp_path):
+    assert chain.is_transient(None) and chain.is_transient("ConnectionError: reset by peer")
+    assert chain.is_transient("OSError: HTTP 503 for https://x") and chain.is_transient("ReadTimeout(...)")
+    assert not chain.is_transient("OSError: HTTP 401 for https://storage.googleapis.com/x.csv")
+    assert not chain.is_transient("KeyError: 'model'")
+    chain.advance("nb2_cf", {"complete": False, "error": "OSError: HTTP 401 for https://x"}, log=lambda *a: None)
+    assert fake_kaggle["pushed"] == [] and fake_kaggle["published"] == []
+
+
+def test_failed_nb0_publishes_its_indices_for_the_retry(fake_kaggle, tmp_path):
+    d = tmp_path / "working" / "aigi-plan-v1"
+    d.mkdir(parents=True)
+    (d / "idx_openfake_train.parquet").write_bytes(b"x")
+    chain.advance("nb0_plan", {"complete": False, "error": "ReadTimeout"}, log=lambda *a: None)
+    assert fake_kaggle["published"] == [("aigi-plan-v1", "aigi-plan-v1-partial")]
+    assert fake_kaggle["pushed"] == [("nb0_plan", ("alice/aigi-plan-v1-partial",))]

@@ -294,6 +294,8 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     envmod.preflight(env, urls=[env.hf_url(of["repo"], "README.md"), env.hf_url(cf["repo"], "README.md"),
                                 env.hf_url(S["dda"]["repo"], "README.md")]
                          + ([env.endpoints.bfree_index] if bfree_enabled(S) else []), log=log)
+    for u in [env.endpoints.openimages_ids] + ([env.endpoints.bfree_index] if bfree_enabled(S) else []):
+        log(f"  probe {u}: HTTP {httpio.probe(u, sess)}")     # with the job's own session and auth
 
     # ---------------------------------------------------------------- indices (cached in plan_dir)
     def cached(name: str, build):
@@ -433,9 +435,7 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     def fetch_parquet_sample(df: pd.DataFrame, n: int, img_col: str, src: str) -> list[bytes]:
         if df.empty:
             return []
-        smp = df.sample(min(n, len(df)), random_state=seed)
-        keep_rg = set(map(tuple, smp[["path", "rg"]].drop_duplicates().head(6).to_numpy()))
-        smp = smp[[(p, g) in keep_rg for p, g in zip(smp.path, smp.rg)]]   # few row groups: cheap
+        smp = planning.bench_rows(df, n, max_rg=S["bench_max_rg"], seed=seed)
         out = []
         for b in sources.parquet_batches(fs, smp, img_col=img_col, make_item=lambda r, raw: raw,
                                          open_kw=okw, batch_size=10 ** 6):

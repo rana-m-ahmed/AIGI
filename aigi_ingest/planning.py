@@ -80,6 +80,21 @@ def unique_values(fs, files: list[str], col: str, *, threads: int = 8, open_kw: 
     return s
 
 
+def bench_rows(df: pd.DataFrame, n: int, *, max_rg: int = 8, seed: int = 0) -> pd.DataFrame:
+    """<= n rows spread over <= max_rg hash-chosen row groups, the lowest row numbers inside each
+    (a streamed read stops early). Sampling n rows and THEN keeping a few row groups left ~1 row per
+    group: the NB-0 survey of OpenFake reals had 6 images instead of 120."""
+    if df.empty or n <= 0:
+        return df.iloc[:0]
+    keys = df[["path", "rg"]].drop_duplicates()
+    h = [hashlib.sha1(f"bench:{seed}:{p}:{g}".encode()).hexdigest() for p, g in zip(keys.path, keys.rg)]
+    keys = keys.assign(_h=h).sort_values("_h").head(max_rg)
+    per = -(-n // len(keys))
+    sub = df.merge(keys[["path", "rg", "_h"]], on=["path", "rg"])
+    sub = sub.sort_values(["_h", "row"]).groupby(["path", "rg"], sort=False).head(per)
+    return sub.drop(columns="_h").head(n).reset_index(drop=True)
+
+
 def sample_files(files: list[str], frac: float, seed: int) -> list[str]:
     if frac >= 1:
         return list(files)

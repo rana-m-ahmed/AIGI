@@ -5,21 +5,50 @@ from __future__ import annotations
 import io
 import time
 from typing import Iterator
+from urllib.parse import urlparse
 
 import requests
 
 _UA = {"User-Agent": "aigi-ingest/1.0"}
+HF_HOSTS = ("huggingface.co", "hf.co")
 
 
-def session(token: str | None = None, pool: int = 32) -> requests.Session:
+class HostBearer(requests.auth.AuthBase):
+    """Bearer token for the named hosts (and their subdomains) ONLY. A session-wide Authorization
+    header leaked the HF token to every host and broke public endpoints: Google Cloud Storage
+    answers 401 and S3 400 to an unknown bearer token (Open Images IDs and images).
+    On a redirect to another host requests strips the header and does not re-apply this auth."""
+
+    def __init__(self, token: str, hosts: tuple = HF_HOSTS) -> None:
+        self.token, self.hosts = token, tuple(h.lower() for h in hosts)
+
+    def __call__(self, r):
+        h = (urlparse(r.url).hostname or "").lower()
+        if any(h == d or h.endswith("." + d) for d in self.hosts):
+            r.headers["Authorization"] = f"Bearer {self.token}"
+        return r
+
+
+def session(token: str | None = None, pool: int = 32, auth_hosts: tuple = HF_HOSTS) -> requests.Session:
+    """`token` is sent only to `auth_hosts` (default: Hugging Face), never to other hosts."""
     s = requests.Session()
     s.headers.update(_UA)
     if token:
-        s.headers["Authorization"] = f"Bearer {token}"
+        s.auth = HostBearer(token, auth_hosts)
     ad = requests.adapters.HTTPAdapter(pool_connections=pool, pool_maxsize=pool, max_retries=0)
     s.mount("http://", ad)
     s.mount("https://", ad)
     return s
+
+
+def probe(url: str, sess: requests.Session, timeout: float = 60.0) -> int:
+    """One-byte GET with the real session (same headers/auth as the job): fail in seconds, not
+    after hours of indexing, when an endpoint rejects us."""
+    r = sess.get(url, headers={"Range": "bytes=0-0"}, timeout=timeout, stream=True)
+    r.close()
+    if r.status_code not in (200, 206):
+        raise IOError(f"HTTP {r.status_code} for {url}")
+    return r.status_code
 
 
 def _backoff(attempt: int) -> None:

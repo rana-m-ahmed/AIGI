@@ -506,3 +506,49 @@ def test_bfree_disabled_is_not_planned_probed_or_a_d1_target():
     S2 = spec({"bfree": {"enabled": True}})
     assert bfree_enabled(S2) and _quotas(S2)["C-pair-bfree"] == 12500
     assert not bfree_enabled(spec({"bfree": {"enabled": True, "quota": {"C-pair": 0}}}))
+
+
+def test_hf_token_is_sent_to_hugging_face_hosts_only():
+    import requests
+    from aigi_ingest import httpio
+    s = httpio.session("hf_secret")
+    auth = lambda u: s.prepare_request(requests.Request("GET", u)).headers.get("Authorization")  # noqa: E731
+    assert auth("https://huggingface.co/datasets/x/resolve/main/a.zip") == "Bearer hf_secret"
+    assert auth("https://cdn-lfs.hf.co/x") == "Bearer hf_secret"
+    for u in ("https://storage.googleapis.com/openimages/x.csv",          # answered 401 on Kaggle
+              "https://open-images-dataset.s3.amazonaws.com/train/a.jpg",  # 400
+              "https://www.grip.unina.it/x", "https://huggingface.co.evil.example/x"):
+        assert auth(u) is None, u
+
+
+def test_probe_fails_fast_on_a_rejected_endpoint():
+    from aigi_ingest import httpio
+
+    class R:
+        def __init__(self, c):
+            self.status_code = c
+
+        def close(self):
+            pass
+
+    class S:
+        def __init__(self, c):
+            self.c = c
+
+        def get(self, *a, **k):
+            return R(self.c)
+    assert httpio.probe("http://x", S(206)) == 206
+    with pytest.raises(IOError, match="HTTP 401"):
+        httpio.probe("http://x", S(401))
+
+
+def test_bench_rows_spreads_the_survey_over_row_groups():
+    from aigi_ingest.planning import bench_rows
+    df = pd.DataFrame([{"path": f"f{f}", "rg": g, "row": r} for f in range(20) for g in range(30) for r in range(70)])
+    s = bench_rows(df, 120, max_rg=8, seed=1)
+    assert len(s) == 120                                   # was ~6 with sample-then-keep-6-groups
+    per = s.groupby(["path", "rg"]).size()
+    assert len(per) == 8 and per.max() == 15
+    assert (s.groupby(["path", "rg"]).row.max() < 15).all()    # lowest rows: a streamed read stops early
+    assert bench_rows(df, 120, max_rg=8, seed=1).equals(s)
+    assert len(bench_rows(df.head(5), 120)) == 5 and bench_rows(df.iloc[:0], 10).empty

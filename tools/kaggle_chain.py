@@ -83,6 +83,8 @@ def main() -> None:
     ap.add_argument("--key-var", default="KAGGLE_KEY", help=".env variable holding that account's API token")
     ap.add_argument("--env-file", default=os.path.join(ROOT, ".env"))
     ap.add_argument("--dry-run", action="store_true", help="build everything locally, upload nothing")
+    ap.add_argument("--attach", nargs="*", default=[],
+                    help="extra datasets for NB-0, e.g. <user>/aigi-plan-v1-partial (indices of a failed run)")
     a = ap.parse_args()
 
     if subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT,
@@ -125,7 +127,7 @@ def main() -> None:
         os.makedirs(push_dir)
         shutil.copy(os.path.join(code, "nb0_plan.ipynb"), push_dir)
         with open(os.path.join(push_dir, "kernel-metadata.json"), "w") as f:
-            json.dump(chain.metadata("nb0_plan", a.user), f, indent=1)
+            json.dump(chain.metadata("nb0_plan", a.user, extra_datasets=tuple(a.attach)), f, indent=1)
         if a.dry_run:
             print("dry run: built in", work, "(creds.json removed)")
             os.remove(os.path.join(creds, "creds.json"))
