@@ -253,3 +253,98 @@ def _emit_spooled(slots: list[dict], key: str, done: set[str], make_item) -> Ite
         os.remove(s["fake"])
     if key not in done:
         yield Batch(key, items)
+
+
+# ------------------------------------------------------------------ split-zip central directory
+# Random access into a (split, zip64) archive without streaming it: the central directory at the end
+# of the last part lists every member with its part ("disk") and offset. NB-0 uses it to sample DDA
+# reals AND fakes: the release stores all reals first, so a 600 MB streamed peek saw no fake at all.
+
+def _fsize(f) -> int:
+    raw = getattr(f, "raw", f)
+    if getattr(raw, "size", None) is not None:
+        return int(raw.size)
+    pos = f.tell()
+    n = f.seek(0, 2)
+    f.seek(pos)
+    return int(n)
+
+
+def _read_span(open_part: Callable[[int], Any], n_parts: int, disk: int, off: int, n: int) -> bytes:
+    out = bytearray()
+    while n > 0 and disk < n_parts:
+        f = open_part(disk)
+        sz = _fsize(f)
+        if off >= sz:
+            off -= sz
+            disk += 1
+            continue
+        f.seek(off)
+        chunk = f.read(min(n, sz - off))
+        out += chunk
+        n -= len(chunk)
+        disk, off = disk + 1, 0
+    return bytes(out)
+
+
+def zip_directory(open_part: Callable[[int], Any], n_parts: int) -> list[dict]:
+    """Central directory of a split or single zip (zip64 aware): [{name, disk, offset, csize, method}].
+    open_part(i) -> seekable binary file of part i (the last part holds the end records)."""
+    import struct
+    last = open_part(n_parts - 1)
+    size = _fsize(last)
+    n = min(size, 1 << 16)
+    last.seek(size - n)
+    tail = last.read(n)
+    i = tail.rfind(b"PK\x05\x06")
+    if i < 0:
+        raise ValueError("no end-of-central-directory record in the last part")
+    _d, cd_disk, _nt, total, cd_size, cd_off = struct.unpack("<HHHHII", tail[i + 4:i + 20])
+    if 0xFFFF in (cd_disk, total) or 0xFFFFFFFF in (cd_size, cd_off):
+        j = tail.rfind(b"PK\x06\x06")
+        if j < 0:
+            raise ValueError("zip64 end record not found")
+        _s, _v1, _v2, _dk, cd_disk, _nt, total, cd_size, cd_off = struct.unpack("<QHHIIQQQQ", tail[j + 4:j + 56])
+    cd = _read_span(open_part, n_parts, cd_disk, cd_off, cd_size)
+    out, p = [], 0
+    while p + 46 <= len(cd) and cd[p:p + 4] == b"PK\x01\x02":
+        method, = struct.unpack("<H", cd[p + 10:p + 12])
+        csize, usize = struct.unpack("<II", cd[p + 20:p + 28])
+        nl, el, cl, disk = struct.unpack("<HHHH", cd[p + 28:p + 36])
+        off, = struct.unpack("<I", cd[p + 42:p + 46])
+        name = cd[p + 46:p + 46 + nl].decode("utf-8", "replace")
+        extra, q = cd[p + 46 + nl:p + 46 + nl + el], 0
+        while q + 4 <= len(extra):
+            hid, hl = struct.unpack("<HH", extra[q:q + 4])
+            if hid == 1:                       # zip64: present only for fields that overflowed
+                body, k = extra[q + 4:q + 4 + hl], 0
+                if usize == 0xFFFFFFFF:
+                    usize, = struct.unpack("<Q", body[k:k + 8]); k += 8
+                if csize == 0xFFFFFFFF:
+                    csize, = struct.unpack("<Q", body[k:k + 8]); k += 8
+                if off == 0xFFFFFFFF:
+                    off, = struct.unpack("<Q", body[k:k + 8]); k += 8
+                if disk == 0xFFFF:
+                    disk, = struct.unpack("<I", body[k:k + 4])
+            q += 4 + hl
+        out.append({"name": name, "disk": int(disk), "offset": int(off), "csize": int(csize), "method": int(method)})
+        p += 46 + nl + el + cl
+    if total and len(out) != total:
+        raise ValueError(f"central directory parsed {len(out)} of {total} entries")
+    return out
+
+
+def read_zip_member(open_part: Callable[[int], Any], n_parts: int, e: dict) -> bytes:
+    """One member's bytes by its central-directory entry (stored or deflated)."""
+    import struct
+    import zlib
+    hdr = _read_span(open_part, n_parts, e["disk"], e["offset"], 30)
+    if hdr[:4] != b"PK\x03\x04":
+        raise ValueError(f"bad local header for {e['name']}")
+    nl, el = struct.unpack("<HH", hdr[26:30])
+    data = _read_span(open_part, n_parts, e["disk"], e["offset"] + 30 + nl + el, e["csize"])
+    if e["method"] == 0:
+        return data
+    if e["method"] == 8:
+        return zlib.decompressobj(-15).decompress(data)
+    raise ValueError(f"compression method {e['method']} not supported ({e['name']})")

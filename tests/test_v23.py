@@ -552,3 +552,21 @@ def test_bench_rows_spreads_the_survey_over_row_groups():
     assert (s.groupby(["path", "rg"]).row.max() < 15).all()    # lowest rows: a streamed read stops early
     assert bench_rows(df, 120, max_rg=8, seed=1).equals(s)
     assert len(bench_rows(df.head(5), 120)) == 5 and bench_rows(df.iloc[:0], 10).empty
+
+
+def test_zip_directory_reads_members_by_offset_including_zip64(tmp_path):
+    import zipfile
+    from aigi_ingest import sources
+    p = tmp_path / "a.zip"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("set/real/", b"")
+        z.writestr(zipfile.ZipInfo("set/real/1.png"), b"R" * 1000)                       # stored
+        z.writestr("set/sd2.0/1.png", b"F" * 5000, compress_type=zipfile.ZIP_DEFLATED)
+        with z.open("set/sd2.0/2.png", "w", force_zip64=True) as f:                     # zip64 extra
+            f.write(b"G" * 300)
+    opener = lambda i: open(p, "rb")  # noqa: E731
+    ents = {e["name"]: e for e in sources.zip_directory(opener, 1)}
+    assert set(ents) == {"set/real/", "set/real/1.png", "set/sd2.0/1.png", "set/sd2.0/2.png"}
+    assert sources.read_zip_member(opener, 1, ents["set/real/1.png"]) == b"R" * 1000
+    assert sources.read_zip_member(opener, 1, ents["set/sd2.0/1.png"]) == b"F" * 5000
+    assert sources.read_zip_member(opener, 1, ents["set/sd2.0/2.png"]) == b"G" * 300

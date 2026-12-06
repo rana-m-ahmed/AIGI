@@ -252,6 +252,22 @@ def _peek_zip_names(part_urls: list[str], sess, max_names: int, max_bytes: int,
     return names, fakes, reals
 
 
+_IMG_EXT = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def _dda_directory_sample(part_urls: list[str], sess, d: dict, k: int) -> tuple[list[str], list[bytes], list[bytes]]:
+    """All image member names from the split zip's central directory + k evenly spaced real and fake
+    members read by offset (seconds, not a 600 MB stream that only ever reaches reals)."""
+    opener = lambda i: httpio.open_remote(part_urls[i], sess)    # noqa: E731
+    ents = [e for e in sources.zip_directory(opener, len(part_urls)) if e["name"].lower().endswith(_IMG_EXT)]
+    fk = sorted((e for e in ents if re.search(d["fake_regex"], e["name"], re.I)), key=lambda e: e["name"])
+    rl = sorted((e for e in ents if re.search(d["real_regex"], e["name"], re.I)
+                 and not re.search(d["fake_regex"], e["name"], re.I)), key=lambda e: e["name"])
+    pick = lambda xs: xs[:: max(1, len(xs) // k)][:k]             # noqa: E731
+    read = lambda xs: [sources.read_zip_member(opener, len(part_urls), e) for e in pick(xs)]  # noqa: E731
+    return [e["name"] for e in ents], read(fk), read(rl)
+
+
 def blockiness(arr: np.ndarray) -> float:
     """Peak of the 8-pixel phase profile of luma differences (1.0 = no 8x8 grid)."""
     y = arr.astype(np.float32) @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
@@ -591,12 +607,23 @@ def nb0_plan(plan_dir: str, *, spec_overrides: dict | None = None, reviewed_tabl
     # ---------------------------------------------------------------- DDA + B-Free plans
     d = S["dda"]
     part_urls = [env.hf_url(d["repo"], p) for p in d["parts"]]
-    entries = _eocd_entries(part_urls[-1], sess)
-    total_pairs = (entries // 2) if entries else d["total_pairs_hint"]
-    names, fake_samples, real_samples = _peek_zip_names(part_urls, sess, 400, 600 << 20, 40,
-                                                        d["fake_regex"], d["real_regex"])
-    n_real = sum(bool(re.search(d["real_regex"], n, re.I)) for n in names)
-    n_fake = sum(bool(re.search(d["fake_regex"], n, re.I)) for n in names)
+    try:     # central directory: exact counts, samples of BOTH classes (reals come first in the archive)
+        names, fake_samples, real_samples = _dda_directory_sample(part_urls, sess, d, 40)
+        n_real = sum(bool(re.search(d["real_regex"], n, re.I)) for n in names)
+        n_fake = sum(bool(re.search(d["fake_regex"], n, re.I)) for n in names)
+        total_pairs = min(n_real, n_fake) or d["total_pairs_hint"]
+        entries = len(names)
+    except Exception as e:  # noqa: BLE001
+        log(f"  DDA central directory unreadable ({type(e).__name__}: {str(e)[:200]}); streamed peek instead")
+        entries = _eocd_entries(part_urls[-1], sess)
+        total_pairs = (entries // 2) if entries else d["total_pairs_hint"]
+        names, fake_samples, real_samples = _peek_zip_names(part_urls, sess, 400, 600 << 20, 40,
+                                                            d["fake_regex"], d["real_regex"])
+        n_real = sum(bool(re.search(d["real_regex"], n, re.I)) for n in names)
+        n_fake = sum(bool(re.search(d["fake_regex"], n, re.I)) for n in names)
+    if not fake_samples or not real_samples:
+        log(f"  WARNING: DDA blockiness check has {len(real_samples)} real / {len(fake_samples)} fake samples: "
+            "already_aligned falls back to False (fakes get the DDA JPEG rule)")
     from .transforms import decode_any
 
     def _bk(bs):
