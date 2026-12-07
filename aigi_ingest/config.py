@@ -63,6 +63,8 @@ class JpegCfg:
     dda_p: float = 0.5             # Block A paired-QF probability (DDA ablation)
     webp_method: int = 1           # lossless WebP speed/size trade-off for stored crops
     match_lossy_fakes: bool = True # JPEG fakes: re-encode only when the sampled QF is lower
+    merge_match_history: bool = True   # NB-6: trim so both classes of a block have the same JPEG history
+    history_qf_edges: list = field(default_factory=lambda: [74, 75, 83, 92])  # upper QF edge per bin (+ >last)
 
 
 @dataclass

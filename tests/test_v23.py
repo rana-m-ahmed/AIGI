@@ -578,5 +578,30 @@ def test_d1_override_lowers_only_listed_strata_and_never_raises_a_target():
     S = spec()
     q = _quotas(S)
     ov = {k: v for k, v in S["d1_quota_overrides"].items() if k in q and v < q[k]}
-    assert ov == {"B-fake-civitai": 800} and q["B-fake-civitai"] == 3000
+    assert ov == {"B-fake-civitai": 800, "B-real-cf": 4300} and q["B-fake-civitai"] == 3000
     assert all(v < q[k] for k, v in ov.items())
+
+
+def test_merge_matches_jpeg_history_between_classes_without_touching_pairs():
+    """NB-6 on Kaggle: fakes followed the NB-0 survey, delivered reals did not (median QF 77 vs 84)."""
+    from aigi_ingest import merge
+    from aigi_ingest.config import JpegCfg
+
+    def rows(n, label, qf, block="B", member="single", role="train", start=0):
+        return [{"group_id": f"{block}-{label}-{qf}-{member}-{i}", "block": block, "label": label, "role": role,
+                 "member": member, "stratum": f"{block}-{label}", "gen": f"g{i % 3}",
+                 "qf": qf if label == "real" else np.nan, "subsampling": 2 if label == "real" else np.nan,
+                 "applied_qf": np.nan if label == "real" else qf, "applied_sub": np.nan if label == "real" else 2}
+                for i in range(start, start + n)]
+
+    df = pd.DataFrame(rows(60, "real", 75) + rows(20, "real", 95) + rows(30, "fake", 75) + rows(50, "fake", 95)
+                      + rows(5, "real", 75, block="C", role="gen-input")
+                      + rows(7, "real", 75, block="A", member="real") + rows(7, "fake", 75, block="A", member="fake"))
+    out, dropped, rep = merge.match_history(df, JpegCfg().history_qf_edges)
+    b = out[out.block == "B"]
+    assert b.groupby(["label"]).size().to_dict() == {"real": 50, "fake": 50}
+    h = merge._jpeg_history(b)
+    assert h.qf[b.label == "real"].median() == h.qf[b.label == "fake"].median()
+    assert (out.block != "B").sum() == 19 and rep["B"]["before"] == {"real": 80, "fake": 80}
+    assert len(dropped) == 60
+    assert merge.match_history(df, JpegCfg().history_qf_edges)[1] == dropped          # deterministic

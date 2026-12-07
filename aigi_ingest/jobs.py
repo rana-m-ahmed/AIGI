@@ -1455,8 +1455,18 @@ def nb6_merge(*, inputs: dict[str, str] | None = None, plan_dir=None, out_dir=No
     log(f"after dedup + trim: {train.group_id.nunique():,} groups, {len(train):,} files; "
         f"dedup drops {dd_drops.reason.value_counts().to_dict() if len(dd_drops) else {}}")
 
-    # D1 counts / D2 spread
+    # D1 counts what acquisition delivered; the JPEG-history match below trims on purpose
     have = train.drop_duplicates("group_id").groupby("stratum").size().to_dict()
+    hm: dict = {}
+    if cfg.jpeg.merge_match_history:
+        train, unmatched, hm = merge.match_history(train, cfg.jpeg.history_qf_edges)
+        for b, v in hm.items():
+            log(f"  JPEG-history match, block {b}: {v['before']} -> {v['after']}")
+        if unmatched:
+            dd_drops = pd.concat([dd_drops, pd.DataFrame({"group_id": unmatched, "reason": "history_match",
+                                                          "match": ""})], ignore_index=True)
+
+    # D1 counts / D2 spread
     d1 = {st: {"have": int(have.get(st, 0)), "quota": q} for st, q in quotas.items()}
     ok1 = all(v["have"] >= 0.95 * v["quota"] for v in d1.values())
     blk = train[train["sample"].str.contains(r"\.c\d+(?:\.(?:real|fake))?\.webp$")]
@@ -1527,7 +1537,7 @@ def nb6_merge(*, inputs: dict[str, str] | None = None, plan_dir=None, out_dir=No
         by_label = {r: {str(k): int(v) for k, v in row.items()} for r, row in t.iterrows()}
     eval_counts = evals.drop_duplicates("group_id").groupby("stratum").size().to_dict()
     extra = {"inputs": inputs, "train_groups": int(train.group_id.nunique()), "train_files": int(len(train)),
-             "eval_files": int(len(evals)), "drop_reasons_by_label": by_label,
+             "eval_files": int(len(evals)), "drop_reasons_by_label": by_label, "history_match": hm,
              "eval_images_by_stratum": {k: int(v) for k, v in eval_counts.items()},
              "code_version": code_version(), "plan_id": plan["_plan_id"]}
     # training index for Part 2/3: dataset slug + path relative to the dataset root, so it

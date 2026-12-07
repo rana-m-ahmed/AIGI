@@ -4,7 +4,7 @@ Each has a test; breaking one silently biases the training data.
 
 | # | Invariant | Where enforced | Test |
 |---|---|---|---|
-| I1 | No transform/gate/random draw depends on the label. JPEG matching applies to fakes because reals already carry JPEG history; the *draw* (rng_for key) is label-free. | process.py, transforms.py | test_core::test_scale_label_independent…, test_shortcuts |
+| I1 | No transform/gate/random draw depends on the label. JPEG matching applies to fakes because reals already carry JPEG history; the *draw* (rng_for key) is label-free. One class-aware selection exists, to remove a shortcut: NB-6 `merge.match_history` (D-41). | process.py, transforms.py | test_core::test_scale_label_independent…, test_shortcuts |
 | I2 | Transform order: decode → gates → JPEG match (native res) → scale → crop. Reversing JPEG/scale gives fakes a fresh grid reals lose. | process._single/_pair | test_shortcuts |
 | I3 | Crop offsets are multiples of 8 (16 for windows) in the ORIGINAL JPEG grid: border trims are rounded up to `grid_align` (16) and EXIF-transposed JPEGs are re-cropped by `exif_grid_offset`, so grid phase is equal across classes. | transforms.place_crops, gates.trim_borders, gates.decode_normalize | test_core, test_v23 |
 | I4 | Pairs: identical geometry, trims, scale target, crop boxes; either member fails → pair dropped; members never dedup each other. | process._pair, writer.add, merge.global_dedup | test_pipeline::test_pairs…, test_sources::test_global_dedup… |

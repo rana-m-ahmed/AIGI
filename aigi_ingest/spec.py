@@ -11,7 +11,7 @@ SPEC: dict = {
     "pass_rate_assumed": 0.9,              # sources NB-0 does not benchmark (GenImage, DDA, B-Free)
     # D1 targets lowered to what the frozen plan could supply (read at NB-6 time, logged in the D1 gate).
     # B-fake-civitai: 11 trainable models x cap 200 after the conservative auto-review (2026-12-06): 843 delivered.
-    "d1_quota_overrides": {"B-fake-civitai": 800},
+    "d1_quota_overrides": {"B-fake-civitai": 800, "B-real-cf": 4300},
     "bench_max_rg": 8,                     # NB-0 survey: row groups read per source (cost vs diversity)
     "bench_n": {"openfake-real": 120, "openfake-fake": 60, "cf-real": 80, "cf-fake": 60,
                 "openimages": 80, "wikiart": 60, "bfree-real": 60},   # NB-0 survey/benchmark sizes

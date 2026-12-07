@@ -123,6 +123,35 @@ def trim_to_quota(train: pd.DataFrame, quotas: dict[str, int]) -> tuple[pd.DataF
     return train[train["group_id"].isin(set(keep))], short
 
 
+def match_history(train: pd.DataFrame, qf_edges: list) -> tuple[pd.DataFrame, list[str], dict]:
+    """Trim so that, per block, real and fake single images have the SAME compression history
+    (no JPEG / QF bin, 4:2:0 or not): each bin keeps min(n_real, n_fake) groups per class, chosen
+    like trim_to_quota (generator round-robin, hash order). Class-aware by design: NB-0 draws the
+    fakes' JPEG from a small survey of reals, and the reals actually delivered can differ.
+    Pairs, gen-input rows and blocks without single images of both classes are not touched.
+    Returns (kept_train, dropped group_ids, report)."""
+    single = train["member"].fillna("single") == "single" if "member" in train else pd.Series(True, train.index)
+    img = train[single & (train["role"] != "gen-input")].drop_duplicates("group_id")
+    img = img[img["block"].map(img.groupby("block")["label"].nunique()) == 2]
+    if not len(img):
+        return train, [], {}
+    h = _jpeg_history(img)
+    qbin = np.where(h["has_jpeg"], np.searchsorted(np.asarray(qf_edges), h["qf"].fillna(0), side="left"), -1)
+    key = [f"{b}|{q}|{int(s == 2)}" for b, q, s in zip(img["block"], qbin, h["sub"])]
+    img = img.assign(_bin=key)
+    n = img.groupby(["_bin", "label"]).size().unstack(fill_value=0).min(axis=1)
+    cells = img.assign(stratum=[f"{k}|{lab}" for k, lab in zip(img["_bin"], img["label"])])
+    kept, _ = trim_to_quota(cells, {f"{k}|{lab}": int(v) for k, v in n.items() for lab in ("real", "fake")})
+    dropped = sorted(set(img["group_id"]) - set(kept["group_id"]))
+    after = img[~img["group_id"].isin(set(dropped))]
+    rep = {b: {"before": {k: int(v) for k, v in sub_["label"].value_counts().items()},
+               "after": {k: int(v) for k, v in after[after["block"] == b]["label"].value_counts().items()},
+               "dropped_by_stratum": {k: int(v) for k, v in
+                                      sub_[sub_["group_id"].isin(set(dropped))]["stratum"].value_counts().items()}}
+           for b, sub_ in img.groupby("block")}
+    return train[~train["group_id"].isin(set(dropped))], dropped, rep
+
+
 # ------------------------------------------------------------------ probe features
 
 def _ycbcr(arr: np.ndarray) -> np.ndarray:
