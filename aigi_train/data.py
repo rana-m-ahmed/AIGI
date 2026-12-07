@@ -10,6 +10,7 @@ resumed from a checkpoint at step s sees exactly the batches it would have seen.
 from __future__ import annotations
 
 import hashlib
+import glob
 import io
 import os
 import re
@@ -32,19 +33,20 @@ def h64(*parts) -> int:
 # ------------------------------------------------------------------ index
 
 def resolve_roots(datasets, roots: dict | None = None, input_dir: str = "/kaggle/input") -> dict:
-    """dataset slug -> directory. Explicit roots win; otherwise /kaggle/input/<slug>, also
-    searching one level down (Kaggle sometimes mounts a dataset under a version folder)."""
+    """dataset slug -> directory. Explicit roots win; otherwise the shallowest folder of that name
+    under /kaggle/input: <slug>, datasets/<owner>/<slug>, or inside an attached notebook output
+    (notebooks/<owner>/<kernel>/<slug>)."""
     out = {}
     for ds in datasets:
         if roots and ds in roots:
             out[ds] = roots[ds]
             continue
-        cand = os.path.join(input_dir, ds)
-        if not os.path.isdir(cand):
-            hits = [os.path.join(input_dir, d, ds) for d in (os.listdir(input_dir) if os.path.isdir(input_dir) else [])
-                    if os.path.isdir(os.path.join(input_dir, d, ds))]
-            cand = hits[0] if hits else cand
-        out[ds] = cand
+        hits: list = []
+        for depth in range(5):
+            hits = [h for h in sorted(glob.glob(os.path.join(input_dir, *["*"] * depth, ds))) if os.path.isdir(h)]
+            if hits:
+                break
+        out[ds] = hits[0] if hits else os.path.join(input_dir, ds)
     return out
 
 
@@ -96,8 +98,9 @@ def training_rows(index: pd.DataFrame, blocks=("A", "B", "C")) -> pd.DataFrame:
 def unit_table(rows: pd.DataFrame, cfg: DataCfg) -> pd.DataFrame:
     """One row per unit with its member row indices and sampling probability.
 
-    p(unit) = w_block * p(kind | block) * p(family | block, kind) / n_units(family), where kind is
-    real single / fake single / pair. With class_balance the singles' share of a block is split
+    share(unit) = w_block * p(kind | block) * p(family | block, kind) / n_units(family) is the unit's
+    share of the IMAGES seen, where kind is real single / fake single / pair; the sampler draws units,
+    so p = share / n_images(unit) (a pair delivers two images). With class_balance the singles' share of a block is split
     equally between real and fake, so the many fake families (or the few real strata) cannot tilt
     the class prior the detector learns; pairs are balanced by construction."""
     g = rows.groupby("unit", sort=True)
@@ -116,7 +119,8 @@ def unit_table(rows: pd.DataFrame, cfg: DataCfg) -> pd.DataFrame:
     for b, sub in u.groupby("block"):
         kinds = sub["kind"].value_counts()
         n_single = int(kinds.get("real", 0) + kinds.get("fake", 0))
-        share = {"pair": kinds.get("pair", 0) / len(sub)}
+        n_pair_img = int(sub.loc[sub["kind"] == "pair", "n_img"].sum())
+        share = {"pair": n_pair_img / int(sub["n_img"].sum())}
         singles = [k for k in ("real", "fake") if kinds.get(k, 0)]
         for k in singles:
             share[k] = ((1 - share["pair"]) / len(singles) if cfg.class_balance
@@ -126,6 +130,7 @@ def unit_table(rows: pd.DataFrame, cfg: DataCfg) -> pd.DataFrame:
             pf = nf.astype(float) ** cfg.family_temperature
             pf /= pf.sum()
             w[u.index.get_indexer(sk.index)] = (bw[b] / tot) * share[k] * sk["family"].map(pf / nf).to_numpy()
+    w = w / u["n_img"].to_numpy()
     u["p"] = w / w.sum()
     return u.reset_index(names="unit")
 

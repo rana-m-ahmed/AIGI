@@ -257,7 +257,8 @@ res = tjobs.nb7_generate(manifest_dir=MANIFEST, roots=roots,
                          out_dir=os.path.join(OUT_ROOT, "aigi-gen-v1") if FIXTURE else None,
                          plan_dir=PLAN_DIR, overrides=OVERRIDES,
                          devices=[torch.device("cpu")] if FIXTURE else None,
-                         vae_loader=ttest.vae_stub if FIXTURE else None, publish=PUBLISH, log=LOG)
+                         vae_loader=ttest.vae_stub if FIXTURE else None, log=LOG,
+                         publish=PUBLISH and bool(os.environ.get("KAGGLE_USERNAME")))   # else: attach this output
 print("complete:", res["complete"], "| files:", res["n_files"], "| blocking gates failed:", res.get("blocking_failed"))
 assert not res.get("blocking_failed"), "a blocking data gate failed: do not train on this output"'''
 

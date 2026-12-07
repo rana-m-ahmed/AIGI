@@ -36,7 +36,8 @@ class ModelCfg:
 class DataCfg:
     seed: int = 1234
     blocks: tuple = ("A", "B", "C")
-    block_weights: dict = field(default_factory=lambda: {"A": 0.35, "B": 0.45, "C": 0.20})
+    # share of the IMAGES seen per block (D-42). C holds only ~2.7K windows: more would repeat each > 30x
+    block_weights: dict = field(default_factory=lambda: {"A": 0.35, "B": 0.55, "C": 0.10})
     family_temperature: float = 0.5      # within a block and class: p(family) ~ n_family ** T (1 = proportional)
     class_balance: bool = True           # single crops of a block: half the weight real, half fake
     val_frac: float = 0.01               # share of training GROUPS held out for validation (never trained on)

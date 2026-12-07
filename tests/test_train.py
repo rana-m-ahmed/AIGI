@@ -109,8 +109,9 @@ def test_units_pairs_and_probabilities():
     assert len(tr) == 100 and not tr["sample"].str.contains("win").any()
     u = unit_table(tr, DataCfg())
     assert len(u) == 70 and abs(u["p"].sum() - 1) < 1e-9
-    pa = u[u.block == "A"]["p"].sum() / u["p"].sum()
-    assert abs(pa - 0.35 / 0.80) < 1e-9             # block weights renormalised over present blocks
+    img = u["p"] * u["n_img"]
+    pa = img[u.block == "A"].sum() / img.sum()
+    assert abs(pa - 0.35 / 0.90) < 1e-9             # share of IMAGES, renormalised over present blocks
     assert (u[u.block == "A"]["n_img"] == 2).all()
 
 

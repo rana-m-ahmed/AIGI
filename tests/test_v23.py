@@ -605,3 +605,27 @@ def test_merge_matches_jpeg_history_between_classes_without_touching_pairs():
     assert (out.block != "B").sum() == 19 and rep["B"]["before"] == {"real": 80, "fake": 80}
     assert len(dropped) == 60
     assert merge.match_history(df, JpegCfg().history_qf_edges)[1] == dropped          # deterministic
+
+
+def test_roots_resolve_in_every_kaggle_mount_layout(tmp_path):
+    """Real Kaggle mounts datasets at input/datasets/<owner>/<slug>: NB-7/8 looked one level deep."""
+    from aigi_train.data import resolve_roots
+    for rel in ("datasets/me/aigi-src-reals", "notebooks/me/aigi-nb7/aigi-gen-v1", "aigi-flat"):
+        (tmp_path / rel).mkdir(parents=True)
+    r = resolve_roots(["aigi-src-reals", "aigi-gen-v1", "aigi-flat"], None, str(tmp_path))
+    assert [os.path.relpath(v, tmp_path).replace(os.sep, "/") for v in r.values()] == [
+        "datasets/me/aigi-src-reals", "notebooks/me/aigi-nb7/aigi-gen-v1", "aigi-flat"]
+
+
+def test_block_weights_are_shares_of_images_not_of_sampling_units():
+    """A pair unit delivers two images: weighting units gave the paired blocks twice their share."""
+    from aigi_train.config import DataCfg
+    from aigi_train.data import unit_table
+    rows = []
+    for i in range(40):
+        rows += [{"unit": f"a{i}", "block": "A", "family": "v", "stratum": "s", "group_id": f"a{i}", "y": y}
+                 for y in (0, 1)]
+        rows.append({"unit": f"b{i}", "block": "B", "family": "f", "stratum": "s", "group_id": f"b{i}", "y": i % 2})
+    u = unit_table(pd.DataFrame(rows), DataCfg(block_weights={"A": 0.4, "B": 0.6}))
+    img = (u.p * u.n_img) / (u.p * u.n_img).sum()
+    assert img[u.block == "A"].sum() == pytest.approx(0.4) and img[u.block == "B"].sum() == pytest.approx(0.6)
