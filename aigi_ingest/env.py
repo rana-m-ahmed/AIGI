@@ -226,7 +226,11 @@ def publish_dataset(folder: str, slug: str, title: str, *, log=print, dry_run: b
         log(f"[publish] kaggle {' '.join(cmd)}  ({size:.2f} GB)")
         r = kaggle_run(cmd, timeout=None)
         log(redact(r.stdout[-2000:] + r.stderr[-2000:]))
-        if r.returncode == 0:
+        # the CLI exits 0 when Kaggle rejects the upload ("Dataset creation error: ... quota")
+        rejected = [ln for ln in (r.stdout + r.stderr).splitlines() if "creation error" in ln.lower()]
+        if rejected and "quota" in rejected[0].lower():       # a retry re-uploads and fails the same way
+            raise RuntimeError(f"publishing {slug} refused: {redact(rejected[0])[:300]}")
+        if r.returncode == 0 and not rejected:
             return f"{user}/{slug}"
         time.sleep(30 * (attempt + 1))
     raise RuntimeError(f"publishing {slug} failed; files are still in {folder}")

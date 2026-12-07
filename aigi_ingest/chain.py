@@ -216,6 +216,8 @@ def is_transient(error: str | None) -> bool:
     """Worth another session? An incomplete run without an error (watchdog) or a network-type error
     is; a deterministic one (HTTP 401/403/404, KeyError, ValueError, ...) repeats identically: the
     first launch retried an HTTP 401 three times, ~5 h each."""
+    if error and "quota" in error.lower():        # full private storage: only the owner can fix it
+        return False
     return not error or any(t in error.lower() for t in _TRANSIENT)
 
 

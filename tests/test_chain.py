@@ -215,3 +215,30 @@ def test_failed_nb0_publishes_its_indices_for_the_retry(fake_kaggle, tmp_path):
     chain.advance("nb0_plan", {"complete": False, "error": "ReadTimeout"}, log=lambda *a: None)
     assert fake_kaggle["published"] == [("aigi-plan-v1", "aigi-plan-v1-partial")]
     assert fake_kaggle["pushed"] == [("nb0_plan", ("alice/aigi-plan-v1-partial",))]
+
+
+@pytest.mark.parametrize("msg,calls", [
+    ("Dataset creation error: The size of your files is 27.857 GB, it exceeds the 5.449 GB of remaining private quota", 1),
+    ("Dataset version creation error: something else", 3)])
+def test_rejected_upload_is_a_failure_although_the_cli_exits_0(monkeypatch, tmp_path, msg, calls):
+    """NB-5 on Kaggle: the 30 GB bench set was refused, publish "succeeded", nb6 never started."""
+    seen = []
+
+    class R:
+        returncode, stdout, stderr = 0, msg, ""
+
+    def run(args, timeout=None):
+        if args[1] != "status":
+            seen.append(args)
+        return R()
+
+    monkeypatch.setenv("KAGGLE_USERNAME", "alice")
+    monkeypatch.setenv("KAGGLE_API_TOKEN", "KGAT_x")
+    monkeypatch.setattr(envmod, "kaggle_run", run)
+    monkeypatch.setattr(envmod.time, "sleep", lambda s: None)
+    (tmp_path / "a.tar").write_bytes(b"x")
+    with pytest.raises(RuntimeError) as e:
+        envmod.publish_dataset(str(tmp_path), "s", "t", log=lambda *a: None)
+    assert len(seen) == calls
+    if "quota" in msg:
+        assert not chain.is_transient(f"RuntimeError: {e.value}")
