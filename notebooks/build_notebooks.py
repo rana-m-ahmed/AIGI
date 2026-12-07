@@ -258,7 +258,7 @@ res = tjobs.nb7_generate(manifest_dir=MANIFEST, roots=roots,
                          plan_dir=PLAN_DIR, overrides=OVERRIDES,
                          devices=[torch.device("cpu")] if FIXTURE else None,
                          vae_loader=ttest.vae_stub if FIXTURE else None, log=LOG,
-                         publish=PUBLISH and bool(os.environ.get("KAGGLE_USERNAME")))   # else: attach this output
+                         publish=PUBLISH and bool(os.environ.get("KAGGLE_API_TOKEN") or os.environ.get("KAGGLE_KEY")))   # else: attach this output
 print("complete:", res["complete"], "| files:", res["n_files"], "| blocking gates failed:", res.get("blocking_failed"))
 assert not res.get("blocking_failed"), "a blocking data gate failed: do not train on this output"'''
 
