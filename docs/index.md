@@ -14,6 +14,7 @@ generation, DDP LoRA fine-tuning, real-only condition-calibrated evaluation. Ver
 | [data-contracts.md](data-contracts.md) | read/write manifests, shards, plans, item dicts, strata |
 | [quality-gates.md](quality-gates.md) | understand gates 1–15 (per image) and D1–D12 (dataset) |
 | [sources.md](sources.md) | touch a dataset, its access method, quota or label rule |
+| [data_plan.md](data_plan.md) | final data plan and audit findings before training |
 | [runbook.md](runbook.md) | run the notebooks on Kaggle, resume, recover |
 | [development.md](development.md) | test, debug, add a source/gate/notebook |
 | [decisions.md](decisions.md) | know why something is the way it is (and the bugs already fixed) |
