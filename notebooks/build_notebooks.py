@@ -187,12 +187,38 @@ CPU_EXTRAS = ["stream-unzip", "stream-inflate", "pycryptodome", "invisible-water
 GPU_EXTRAS = ["timm>=1.0.20"]
 
 
+AUDIT_RUN = '''from aigi_train import dataaudit
+roots = {d: os.path.join(OUT_ROOT, d) for d in os.listdir(OUT_ROOT)} if FIXTURE else None
+MANIFEST = os.path.join(OUT_ROOT, "aigi-manifest-v1") if FIXTURE else tjobs.find_input("train_index.parquet")
+GEN = os.path.join(OUT_ROOT, "aigi-gen-v1") if FIXTURE else tjobs.find_input("gen_index.parquet")
+assert GEN, "attach the NB-7 output: the audit must cover the generated pairs too"
+OVERRIDES = {"audit": {"workers": 1, "probe_units": 200}} if FIXTURE else {}
+res = dataaudit.run_audit([os.path.join(MANIFEST, "train_index.parquet"), os.path.join(GEN, "gen_index.parquet")],
+                          os.path.join(MANIFEST, "eval_manifest.parquet"), roots,
+                          os.path.join(OUT_ROOT, "aigi-audit-v1") if FIXTURE else "/kaggle/working/aigi-audit-v1",
+                          overrides=OVERRIDES, log=LOG)'''
+
+AUDIT_SHOW = '''from IPython.display import Markdown, display
+OUT = os.path.join(OUT_ROOT, "aigi-audit-v1") if FIXTURE else "/kaggle/working/aigi-audit-v1"
+display(Markdown(open(os.path.join(OUT, "AUDIT.md")).read()))'''
+
+AUDIT_NBS = {
+    "nb7b_audit": {
+        "title": "NB-7b · Final data audit (the data NB-8 will train on)",
+        "time": "~30-60 min (CPU)",
+        "inputs": "Attach `aigi-manifest-v1`, every `aigi-src-*` dataset and the NB-7 output.",
+        "body": [("code", AUDIT_RUN), ("code", AUDIT_SHOW)],
+    },
+}
+
+
 def setup_cell(name: str, gpu: bool, extras: list | None = None) -> str:
     ex = extras if extras is not None else (GPU_EXTRAS if gpu else CPU_EXTRAS)
     return (SETUP.replace("__NB_NAME__", name).replace("__COMMIT__", COMMIT_PIN)
             .replace("__ACCEL__", "GPU T4 x2" if gpu else "None (CPU)")
             .replace("__EXTRAS__", repr(ex))
-            .replace("__TRAIN_IMPORT__", "\nfrom aigi_train import jobs as tjobs, testing as ttest" if gpu else ""))
+            .replace("__TRAIN_IMPORT__", "\nfrom aigi_train import jobs as tjobs, testing as ttest"
+                     if gpu or name in AUDIT_NBS else ""))
 
 
 def build_nb(name: str, d: dict) -> nbf.NotebookNode:
@@ -435,9 +461,9 @@ def main() -> None:
     for name, d in NBS.items():
         nbf.write(build_nb(name, d), os.path.join(HERE, f"{name}.ipynb"))
     nbf.write(build_nb("nb6_merge", NB6), os.path.join(HERE, "nb6_merge.ipynb"))
-    for name, d in GPU_NBS.items():
+    for name, d in {**GPU_NBS, **AUDIT_NBS}.items():
         nbf.write(build_nb(name, d), os.path.join(HERE, f"{name}.ipynb"))
-    print("wrote", len(NBS) + 1 + len(GPU_NBS), "notebooks")
+    print("wrote", len(NBS) + 1 + len(GPU_NBS) + len(AUDIT_NBS), "notebooks")
 
 
 if __name__ == "__main__":

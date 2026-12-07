@@ -112,6 +112,21 @@ def nb7_generate(*, manifest_dir: str | None = None, roots: dict | None = None, 
     return res
 
 
+def apply_audit(index: list[str], audit_dir: str | None, out_dir: str, log=print) -> list[str]:
+    """Drop the groups NB-7b found broken (audit_exclude.parquet) before anything reads the index."""
+    path = os.path.join(audit_dir or "", "audit_exclude.parquet")
+    if not audit_dir or not os.path.exists(path):
+        log("NOTE: no audit_exclude.parquet attached: training without the NB-7b exclusions")
+        return index
+    bad = set(pd.read_parquet(path)["group_id"])
+    df = pd.concat([pd.read_parquet(p) for p in index], ignore_index=True)
+    kept = df[~df["group_id"].isin(bad)]
+    out = os.path.join(out_dir, "train_index_audited.parquet")
+    kept.to_parquet(out, index=False)
+    log(f"audit: {len(bad)} broken groups, {len(df) - len(kept)} rows removed from the training index")
+    return [out]
+
+
 # ------------------------------------------------------------------ NB-8
 
 def resume_dirs(input_dir: str = "/kaggle/input") -> list[str]:
@@ -182,7 +197,7 @@ def launch(spec_path: str, nproc: int, *, attempts: int = 4, log=print, env_extr
 def nb8_train(*, manifest_dir: str | None = None, gen_dir: str | None = None, roots: dict | None = None,
               out_dir: str | None = None, overrides: dict | None = None, name: str = "dinov3l-lora",
               session_hours: float | None = None, do_preflight: bool = True, device: str | None = None,
-              workers: int | None = None, log=print, _fault: dict | None = None) -> dict:
+              workers: int | None = None, audit_dir: str | None = None, log=print, _fault: dict | None = None) -> dict:
     t0 = time.time()
     cfg = TrainConfig(name=name)
     if overrides:
@@ -197,6 +212,7 @@ def nb8_train(*, manifest_dir: str | None = None, gen_dir: str | None = None, ro
         log("NOTE: no gen_index.parquet attached: training on Part-1 data only")
     out_dir = out_dir or os.path.join("/kaggle/working", f"aigi-train-{name}")
     os.makedirs(out_dir, exist_ok=True)
+    index = apply_audit(index, audit_dir or find_input("audit_exclude.parquet"), out_dir, log=log)
     n_gpu = gpus()
     device = device or ("cuda" if n_gpu else "cpu")
     rdirs = resume_dirs()

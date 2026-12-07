@@ -90,7 +90,7 @@ Helpers: `load_plan` (+`_plan_id`, code-version check), `plan_df`, `_run_jobs`/`
 ```bash
 pip install -e ".[full]" pytest nbclient nbformat ipykernel   # local dev
 pytest -q -m "not slow"          # 161 tests, ~2 min
-pytest -q                        # 166 tests, ~45 min (statistical, CPU training e2e, all 10 notebooks)
+pytest -q                        # 183 tests, ~45 min (statistical, CPU training e2e, all 11 notebooks)
 python tests/run_e2e.py /tmp/fx  # all jobs on the fixture world, prints gate results
 python notebooks/build_notebooks.py   # regenerate notebooks after editing the generator
 ```

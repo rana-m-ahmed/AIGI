@@ -32,7 +32,7 @@ aigi-manifest-v1 (train_index, train_manifest, eval_index) + aigi-src-* shards
 | `train.py` | torchrun entry point `run(spec)`: AMP fp16 + GradScaler(500), `no_sync` accumulation, pair-rank hinge, flags all_reduce(MAX), checkpoints, watchdog, OOM ceiling |
 | `ckpt.py` | atomic save/keep-2, `latest` across dirs (torn files skipped), OOM ceiling files |
 | `audit.py` | `activation_audit`, `batch_probe`, `throughput`, `budget` |
-| `gen.py` | `plan_windows`, `mask_box`, `composite`, `match_jpeg_history`, `VAEBank`, `gen_batches`, `finish_pair` |
+| `dataaudit.py` | NB-7b: `pixel_stats`, `broken_groups`, `composition`, `pixel_probes`, `eval_fairness`, `run_audit` (NB-8 drops the excluded groups, `jobs.apply_audit`) |\n| `gen.py` | `plan_windows`, `mask_box`, `composite`, `match_jpeg_history`, `VAEBank`, `gen_batches`, `finish_pair` |
 | `conformal.py` | `conformal_threshold`, `mondrian_thresholds`, `apply_thresholds`, `per_condition_fpr`, `coverage_check` |
 | `evaluate.py` | `load_detector`, `tta_boxes`/`crops_of`, `perturb`, `score_originals`, metrics, bootstrap, temperature, `evaluate_scores`, `save_report` |
 | `features.py` | E1 `nuisance_audit`, C4 `matched_subset`, E2 `inject_bias`/`extract`/`bias_injection_probe` |

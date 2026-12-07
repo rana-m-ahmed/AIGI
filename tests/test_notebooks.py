@@ -28,7 +28,7 @@ def test_all_notebooks_execute_in_order(tmp_path):
     executed = []
     try:
         for name in ("nb0_plan", "nb1_openfake", "nb2_cf", "nb3_reals", "nb4_pairs", "nb5_eval", "nb6_merge",
-                     "nb7_generate", "nb8_train", "nb9_evaluate"):
+                     "nb7_generate", "nb7b_audit", "nb8_train", "nb9_evaluate"):
             nb = nbformat.read(os.path.join(ROOT, "notebooks", f"{name}.ipynb"), as_version=4)
             NotebookClient(nb, timeout=1200, kernel_name="python3",
                            resources={"metadata": {"path": str(tmp_path)}}).execute()
@@ -36,7 +36,8 @@ def test_all_notebooks_execute_in_order(tmp_path):
             executed.append(name)
     finally:
         info["srv"].shutdown()
-    assert len(executed) == 10
+    assert len(executed) == 11
+    assert os.path.exists(os.path.join(out_root, "aigi-audit-v1", "AUDIT.md"))
     assert os.path.exists(os.path.join(out_root, "aigi-gen-v1", "gen_index.parquet"))
     assert os.path.exists(os.path.join(out_root, "aigi-train-dinov3l-lora", "final_ema.pt"))
     assert os.path.exists(os.path.join(out_root, "aigi-eval-report", "EVAL.md"))

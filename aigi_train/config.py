@@ -127,6 +127,18 @@ class EvalCfg:
 
 
 @dataclass
+class AuditCfg:
+    """NB-7b final data audit. Exclusion is from pixels only (never the label)."""
+    static_corr: float = 0.25            # neighbour-pixel luma correlation below this = static / broken
+    flat_std: float = 1.0                # luma std below this = flat
+    probe_units: int = 3000              # units per block for the linear probes
+    probe_warn: float = 0.65             # augmented-crop probe accuracy above this is a warning
+    min_calibrated: float = 0.8          # share of test images with own-condition R-cal calibration
+    meta_warn: float = 0.75              # metadata-only balanced accuracy above this is a warning
+    workers: int = 4
+
+
+@dataclass
 class TrainConfig:
     name: str = "dinov3l-lora"
     model: ModelCfg = field(default_factory=ModelCfg)
@@ -135,6 +147,7 @@ class TrainConfig:
     run: RunCfg = field(default_factory=RunCfg)
     gen: GenCfg = field(default_factory=GenCfg)
     eval: EvalCfg = field(default_factory=EvalCfg)
+    audit: AuditCfg = field(default_factory=AuditCfg)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=1, sort_keys=True)

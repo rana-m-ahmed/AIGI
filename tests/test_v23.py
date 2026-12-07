@@ -629,3 +629,66 @@ def test_block_weights_are_shares_of_images_not_of_sampling_units():
     u = unit_table(pd.DataFrame(rows), DataCfg(block_weights={"A": 0.4, "B": 0.6}))
     img = (u.p * u.n_img) / (u.p * u.n_img).sum()
     assert img[u.block == "A"].sum() == pytest.approx(0.4) and img[u.block == "B"].sum() == pytest.approx(0.6)
+
+
+def test_data_audit_excludes_broken_groups_from_pixels_only_and_nb8_applies_it(tmp_path):
+    """The contact sheets showed crops of pure static among the fakes: no gate looked for them."""
+    from aigi_train import dataaudit, jobs
+    from aigi_train.config import AuditCfg
+    rng = np.random.default_rng(0)
+    pic = np.asarray(Image.fromarray(photo(256, 256, 1)).convert("RGB"))
+    static = rng.integers(0, 256, (256, 256, 3), dtype=np.uint8)
+    flat = np.full((256, 256, 3), 90, np.uint8)
+    cfg = AuditCfg()
+    stats = []
+    for gid, label, arr in (("ok", "fake", pic), ("noise", "fake", static), ("noise-r", "real", static),
+                            ("pair", "real", pic), ("pair", "fake", static), ("blank", "real", flat)):
+        c, s = dataaudit.pixel_stats(arr)
+        stats.append({"group_id": gid, "label": label, "corr": c, "std": s})
+    bad = dataaudit.broken_groups(pd.DataFrame(stats), cfg.static_corr, cfg.flat_std)
+    assert dict(zip(bad.group_id, bad.reason)) == {"noise": "static", "noise-r": "static", "pair": "static",
+                                                   "blank": "flat"}
+    bad.to_parquet(tmp_path / "audit_exclude.parquet")
+    idx = tmp_path / "train_index.parquet"
+    pd.DataFrame({"group_id": ["ok", "ok", "noise", "pair", "pair"], "sample": list("abcde")}).to_parquet(idx)
+    out = jobs.apply_audit([str(idx)], str(tmp_path), str(tmp_path), log=lambda *a: None)
+    assert list(pd.read_parquet(out[0]).group_id) == ["ok", "ok"]
+    assert jobs.apply_audit([str(idx)], None, str(tmp_path), log=lambda *a: None) == [str(idx)]
+
+
+def test_data_audit_runs_end_to_end_on_real_shards(tmp_path):
+    import io
+    import tarfile
+
+    from aigi_train import dataaudit
+    root = tmp_path / "aigi-src-x"
+    root.mkdir()
+    rows, rng = [], np.random.default_rng(0)
+    with tarfile.open(root / "s.tar", "w") as t:
+        def add(sample, arr, **meta):
+            b = io.BytesIO()
+            Image.fromarray(arr).save(b, "WEBP", lossless=True)
+            ti = tarfile.TarInfo(sample)
+            ti.size = len(b.getvalue())
+            t.addfile(ti, io.BytesIO(b.getvalue()))
+            rows.append({"sample": sample, "dataset": "aigi-src-x", "shard_rel": "s.tar", "role": "train",
+                         "control": False, "family": None, "gen": "g", **meta})
+        for i in range(120):
+            lab = "fake" if i % 2 else "real"
+            arr = np.asarray(Image.fromarray(photo(256, 256, i)).convert("RGB"))
+            if i == 5:
+                arr = rng.integers(0, 256, (256, 256, 3), dtype=np.uint8)
+            add(f"b{i}.c0.webp", arr, label=lab, block="B", stratum=f"B-{lab}-x", source="x", group_id=f"b{i}")
+    pd.DataFrame(rows).to_parquet(tmp_path / "train_index.parquet")
+    ev = [{"group_id": f"{r}{i}", "role": r, "label": "fake" if i % 2 else "real", "stratum": f"{r.upper()}-x-set",
+           "fmt": "JPEG", "qf": 75 if r == "rcal" else 95, "subsampling": 2, "orig_w": 500 + i,
+           "orig_h": 600, "bytes_len": 40000} for r in ("rcal", "t2") for i in range(60)]
+    pd.DataFrame(ev).to_parquet(tmp_path / "eval_manifest.parquet")
+    res = dataaudit.run_audit([str(tmp_path / "train_index.parquet")], str(tmp_path / "eval_manifest.parquet"),
+                              {"aigi-src-x": str(root)}, str(tmp_path / "out"),
+                              overrides={"audit": {"workers": 2, "probe_units": 110}}, log=lambda *a: None)
+    assert res["excluded_groups"] == 1 and res["excluded_by_source_label"] == {"x/fake": 1}
+    assert res["crops_after"] == 119 and res["pixel_probes"]["B"]["stats_augmented"] == res["pixel_probes"]["B"]["stats_augmented"]
+    assert res["eval"]["calibration"]["t2"]["calibrated_share"] == 0.0
+    for f in ("AUDIT.md", "audit.json", "audit_exclude.parquet", "excluded.png", "kept_lowest_correlation.png"):
+        assert os.path.exists(tmp_path / "out" / f), f
