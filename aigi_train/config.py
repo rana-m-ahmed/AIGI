@@ -129,8 +129,8 @@ class EvalCfg:
 @dataclass
 class AuditCfg:
     """NB-7b final data audit. Exclusion is from pixels only (never the label)."""
-    static_chroma: float = 0.4           # static: colour-channel residual correlation below this ...
-    static_lowfreq: float = 0.1          # ... AND 8x8 block means hold less than this share of variance
+    static_chroma: float = 0.6           # static: colour-channel residual correlation below this ...
+    static_lowfreq: float = 0.3          # ... AND 8x8 block means hold less than this share of variance
     flat_std: float = 1.0                # luma std below this = flat
     probe_units: int = 3000              # units per block for the linear probes
     probe_warn: float = 0.65             # augmented-crop probe accuracy above this is a warning
