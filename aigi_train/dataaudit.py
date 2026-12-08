@@ -26,20 +26,29 @@ from .tario import PReader
 _READER: PReader | None = None
 
 
-def pixel_stats(arr: np.ndarray) -> tuple[float, float]:
-    """(neighbour correlation, std) of the luma. Natural and generated pictures are strongly
-    correlated between adjacent pixels; static from a failed generation or a broken file is not.
-    A flat crop has std ~0 (correlation reported as 1: it is judged by std)."""
-    y = arr[..., :3].astype(np.float32) @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
-    y = y - y.mean()
-    var = float((y * y).mean())
+def pixel_stats(arr: np.ndarray) -> tuple[float, float, float]:
+    """(chroma correlation, low-frequency share, luma std).
+    chroma correlation: the smallest correlation between two colour channels' high-pass residuals.
+    Detail in a picture is mostly brightness, so the channels move together (>= 0.8 on every crop
+    looked at); the static of a failed generation is coloured speckle (<= 0).
+    low-frequency share: variance of the 8x8 block means / total variance. Static has no layout."""
+    f = arr[..., :3].astype(np.float32)
+    h, w = (f.shape[0] // 8) * 8, (f.shape[1] // 8) * 8
+    f = f[:h, :w]
+    c = f - f.reshape(-1, 3).mean(0)
+    var = float((c * c).reshape(-1, 3).mean(0).sum())
+    std = float((c @ np.array([0.299, 0.587, 0.114], dtype=np.float32)).std())
     if var < 1e-6:
-        return 1.0, 0.0
-    c = 0.5 * float((y[:, 1:] * y[:, :-1]).mean() + (y[1:] * y[:-1]).mean())
-    return c / var, var ** 0.5
+        return 1.0, 1.0, 0.0
+    hp = f[1:-1, 1:-1] - 0.25 * (f[:-2, 1:-1] + f[2:, 1:-1] + f[1:-1, :-2] + f[1:-1, 2:])
+    e = (hp * hp).reshape(-1, 3).mean(0)
+    chroma = min(float((hp[..., i] * hp[..., j]).mean() / (np.sqrt(e[i] * e[j]) + 1e-9))
+                 for i, j in ((0, 1), (1, 2), (0, 2)))
+    low = float(c.reshape(h // 8, 8, w // 8, 8, 3).mean((1, 3)).reshape(-1, 3).var(0).sum() / var)
+    return chroma, low, std
 
 
-def _stat_one(job) -> tuple[float, float]:
+def _stat_one(job) -> tuple[float, float, float]:
     global _READER
     if _READER is None:
         _READER = PReader()
@@ -54,13 +63,17 @@ def crop_stats(rows: pd.DataFrame, workers: int, log=print) -> pd.DataFrame:
     else:
         out = [_stat_one(j) for j in jobs]
     log(f"measured {len(out):,} crops")
-    return rows.assign(corr=[c for c, _ in out], std=[s for _, s in out])
+    return rows.assign(chroma=[o[0] for o in out], lowfreq=[o[1] for o in out], std=[o[2] for o in out])
 
 
-def broken_groups(stats: pd.DataFrame, static_corr: float, flat_std: float) -> pd.DataFrame:
+def is_static(stats: pd.DataFrame, chroma_corr: float, lowfreq: float) -> np.ndarray:
+    return ((stats["chroma"] < chroma_corr) & (stats["lowfreq"] < lowfreq)).to_numpy()
+
+
+def broken_groups(stats: pd.DataFrame, chroma_corr: float, lowfreq: float, flat_std: float) -> pd.DataFrame:
     """group_id + reason for every group with at least one broken crop. Never looks at the label."""
     reason = np.where(stats["std"] < flat_std, "flat",
-                      np.where(stats["corr"] < static_corr, "static", ""))
+                      np.where(is_static(stats, chroma_corr, lowfreq), "static", ""))
     bad = stats.assign(reason=reason)
     bad = bad[bad["reason"] != ""]
     return bad.drop_duplicates("group_id")[["group_id", "reason"]].reset_index(drop=True)
@@ -170,18 +183,20 @@ def run_audit(index: list[str], eval_manifest: str, roots: dict | None, out_dir:
     rows = attach_paths(rows, roots or {}, os.path.join(out_dir, "offsets.parquet"), log=log)
     log(f"training crops: {len(rows):,}, blocks {rows['block'].value_counts().to_dict()}")
     stats = crop_stats(rows, cfg.audit.workers, log=log)
-    bad = broken_groups(stats, cfg.audit.static_corr, cfg.audit.flat_std)
+    bad = broken_groups(stats, cfg.audit.static_chroma, cfg.audit.static_lowfreq, cfg.audit.flat_std)
+    stats[["sample", "group_id", "source", "gen", "label", "block", "chroma", "lowfreq", "std"]].to_parquet(
+        os.path.join(out_dir, "crop_stats.parquet"), index=False)
     bad.to_parquet(os.path.join(out_dir, "audit_exclude.parquet"), index=False)
     hit = stats[stats["group_id"].isin(set(bad["group_id"]))]
     by = hit.drop_duplicates("group_id").groupby(["source", "label"]).size()
     by_gen = hit.drop_duplicates("group_id").groupby(["source", "gen"]).size().sort_values(ascending=False).head(12)
     log(f"broken groups excluded: {len(bad)} {bad['reason'].value_counts().to_dict()}")
     # the two sheets that verify the threshold: what goes, and the closest crops that stay
-    _sheet(stats[stats["group_id"].isin(set(bad["group_id"])) & (stats["corr"] < cfg.audit.static_corr)]
-           .sort_values("corr"), os.path.join(out_dir, "excluded.png"))
+    _sheet(stats[is_static(stats, cfg.audit.static_chroma, cfg.audit.static_lowfreq)]
+           .sort_values("chroma", ascending=False), os.path.join(out_dir, "excluded.png"))   # nearest to staying first
     kept = stats[~stats["group_id"].isin(set(bad["group_id"]))]
-    _sheet(kept.sort_values("corr"), os.path.join(out_dir, "kept_lowest_correlation.png"))
-    kept = kept.drop(columns=["corr", "std"]).reset_index(drop=True)      # unit members are positions
+    _sheet(kept.sort_values("chroma"), os.path.join(out_dir, "kept_lowest_chroma.png"))
+    kept = kept.drop(columns=["chroma", "lowfreq", "std"]).reset_index(drop=True)      # unit members are positions
     units, comp = composition(kept, cfg)
     log("sampler composition:\n" + comp.round(3).to_string(index=False))
     probes = pixel_probes(kept, units, cfg, log=log)

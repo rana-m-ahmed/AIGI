@@ -637,15 +637,18 @@ def test_data_audit_excludes_broken_groups_from_pixels_only_and_nb8_applies_it(t
     from aigi_train.config import AuditCfg
     rng = np.random.default_rng(0)
     pic = np.asarray(Image.fromarray(photo(256, 256, 1)).convert("RGB"))
+    # fine monochrome texture (fabric, asphalt): the first rule (neighbour correlation) threw it out
+    weave = np.clip(120 + rng.normal(0, 30, (256, 256, 1)) + rng.normal(0, 3, (256, 256, 3)), 0, 255).astype(np.uint8)
     static = rng.integers(0, 256, (256, 256, 3), dtype=np.uint8)
     flat = np.full((256, 256, 3), 90, np.uint8)
     cfg = AuditCfg()
     stats = []
     for gid, label, arr in (("ok", "fake", pic), ("noise", "fake", static), ("noise-r", "real", static),
-                            ("pair", "real", pic), ("pair", "fake", static), ("blank", "real", flat)):
-        c, s = dataaudit.pixel_stats(arr)
-        stats.append({"group_id": gid, "label": label, "corr": c, "std": s})
-    bad = dataaudit.broken_groups(pd.DataFrame(stats), cfg.static_corr, cfg.flat_std)
+                            ("pair", "real", pic), ("pair", "fake", static), ("blank", "real", flat),
+                            ("weave", "real", weave)):
+        c, low, s = dataaudit.pixel_stats(arr)
+        stats.append({"group_id": gid, "label": label, "chroma": c, "lowfreq": low, "std": s})
+    bad = dataaudit.broken_groups(pd.DataFrame(stats), cfg.static_chroma, cfg.static_lowfreq, cfg.flat_std)
     assert dict(zip(bad.group_id, bad.reason)) == {"noise": "static", "noise-r": "static", "pair": "static",
                                                    "blank": "flat"}
     bad.to_parquet(tmp_path / "audit_exclude.parquet")
@@ -690,5 +693,5 @@ def test_data_audit_runs_end_to_end_on_real_shards(tmp_path):
     assert res["excluded_groups"] == 1 and res["excluded_by_source_label"] == {"x/fake": 1}
     assert res["crops_after"] == 119 and res["pixel_probes"]["B"]["stats_augmented"] == res["pixel_probes"]["B"]["stats_augmented"]
     assert res["eval"]["calibration"]["t2"]["calibrated_share"] == 0.0
-    for f in ("AUDIT.md", "audit.json", "audit_exclude.parquet", "excluded.png", "kept_lowest_correlation.png"):
+    for f in ("AUDIT.md", "audit.json", "audit_exclude.parquet", "excluded.png", "kept_lowest_chroma.png", "crop_stats.parquet"):
         assert os.path.exists(tmp_path / "out" / f), f
