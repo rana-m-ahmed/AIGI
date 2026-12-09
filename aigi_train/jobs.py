@@ -313,7 +313,7 @@ def ensemble_scores(scored: dict, cols: list[str]) -> pd.DataFrame:
     acc = {c: 0.0 for c in cols}
     for n in names:
         d = scored[n].set_index("sample").reindex(base.index)
-        r = d[(d.role == "rcal") & (d.y == 0)]["score"]
+        r = d[(d.role == "rcal") & (d.y == 0) & ~d.get("derived_cal", pd.Series(False, d.index)).eq(True)]["score"]
         mu, sd = float(r.mean()), float(r.std()) + 1e-8
         for c in cols:
             acc[c] = acc[c] + (d[c] - mu) / sd
@@ -323,16 +323,36 @@ def ensemble_scores(scored: dict, cols: list[str]) -> pd.DataFrame:
     return out.reset_index()
 
 
-def select_on_t2(reports: dict, ecfg) -> tuple[str, dict]:
-    """Model selection on T2 ONLY: Mondrian TPR on T2 at eps = ecfg.select_eps, ties broken by T2
-    AUC. Returns (best name, {name: (metric, auc)})."""
+def matched_report(sc: pd.DataFrame, role: str, ecfg) -> dict | None:
+    """Metrics on the condition-matched subset of a role (same format/quality/size band in both
+    classes), thresholds from the same R-cal rows. None if fewer than select_matched_min per class."""
+    from .evaluate import evaluate_scores
+    from .features import matched_subset
+    d = sc[(sc["role"] == role) & sc["score"].notna()]
+    if not len(d) or d["y"].nunique() < 2:
+        return None
+    mt = matched_subset(d, "cond")
+    if not len(mt) or (mt["y"] == 0).sum() < ecfg.select_matched_min:
+        return None
+    return evaluate_scores(pd.concat([mt.assign(role=role), sc[sc["role"] == "rcal"]]), ecfg,
+                           report_t3=(role == "t3"))["eps"]
+
+
+def select_on_t2(reports: dict, ecfg, matched: dict | None = None) -> tuple[str, dict]:
+    """Model selection on T2 ONLY: Mondrian TPR at eps = ecfg.select_eps, averaged (weight
+    ecfg.select_matched_weight) with the same on the condition-matched subset, where size and format
+    cannot help; ties broken by T2 AUC. Returns (best name, {name: (metric, auc)})."""
+    f = lambda v: -1.0 if v is None or v != v else float(v)  # noqa: E731
+    tpr_of = lambda eps_rep: ((eps_rep.get(str(ecfg.select_eps), {}).get("t2", {})).get("mondrian") or {}).get("tpr")  # noqa: E731
     vals = {}
     for nm, rep in reports.items():
-        e = rep["eps"].get(str(ecfg.select_eps), {}).get("t2", {})
-        tpr = (e.get("mondrian") or {}).get("tpr")
-        auc = (e.get("global") or {}).get("auc")
-        f = lambda v: -1.0 if v is None or v != v else float(v)  # noqa: E731
-        vals[nm] = (f(tpr), f(auc))
+        tpr = f(tpr_of(rep["eps"]))
+        m = (matched or {}).get(nm)
+        if m is not None and tpr >= 0:
+            w = ecfg.select_matched_weight
+            tpr = (1 - w) * tpr + w * max(0.0, f(tpr_of(m)))
+        auc = (rep["eps"].get(str(ecfg.select_eps), {}).get("t2", {}).get("global") or {}).get("auc")
+        vals[nm] = (tpr, f(auc))
     best = max(sorted(vals), key=lambda k: vals[k])
     return best, vals
 
@@ -351,7 +371,7 @@ def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | No
 
     from .config import EvalCfg
     from .evaluate import evaluate_scores, load_detector, save_report, score_originals
-    from .features import matched_subset, nuisance_audit
+    from .features import nuisance_audit
 
     md = _manifest_dir(manifest_dir)
     out_dir = out_dir or "/kaggle/working/aigi-eval-report"
@@ -380,10 +400,16 @@ def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | No
                 dev = devs[i % len(devs)]
                 m = load_detector(path_of[nm], dev, pretrained=pretrained)
                 sc = score_originals(m, sub, ecfg, dev, log=log)
+                cal = sub[(sub.role == "rcal") & (sub.label == "real")]
+                copies = [score_originals(m, cal, ecfg, dev, recode_spec=v, log=log).assign(
+                    derived_cal=True, sample=lambda d, v=v: d["sample"] + "@" + v)
+                    for v in (ecfg.cal_variants if len(cal) else ())]
                 for spec in (specs if with_robustness else ()):
                     r2 = score_originals(m, sub[sub.role.isin(["rcal", "t2"])], ecfg, dev, perturb_spec=spec, log=log)
                     sc = sc.merge(r2[["sample", "score"]].rename(columns={"score": f"score@{spec}"}),
                                   on="sample", how="left")
+                if copies:
+                    sc = pd.concat([sc.assign(derived_cal=False), *copies], ignore_index=True)
                 res[nm] = sc
                 del m
             except BaseException as e:  # noqa: BLE001  (re-raised below with the model name)
@@ -406,8 +432,10 @@ def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | No
     if ensemble and len(names) > 1:
         scored["ensemble"] = ensemble_scores({n: scored[n] for n in names}, cols)
     reports = {nm: evaluate_scores(d, ecfg, report_t3=False) for nm, d in scored.items()}
-    best, sel = select_on_t2(reports, ecfg)
-    log(f"  selected on T2 (Mondrian TPR @ eps={ecfg.select_eps}, then AUC): {best} {sel[best]}")
+    matched = {nm: matched_report(d, "t2", ecfg) for nm, d in scored.items()}
+    best, sel = select_on_t2(reports, ecfg, matched)
+    log(f"  selected on T2 (Mondrian TPR @ eps={ecfg.select_eps}, all + condition-matched, then AUC): "
+        f"{best} {sel[best]}")
 
     if report_t3:
         _save_json(looks_p, {"looks": looks + 1, "status": "started", "model": best, "t": time.time()})
@@ -420,16 +448,15 @@ def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | No
 
     sc = scored[best]
     sc = sc[sc["score"].notna()]           # unreadable images are counted in the report, not audited
-    extra = {"selection": {"rule": f"t2 mondrian tpr @ eps={ecfg.select_eps}, tie: t2 auc",
+    w = ecfg.select_matched_weight
+    extra = {"selection": {"rule": f"t2 mondrian tpr @ eps={ecfg.select_eps}: {1 - w:g} x all + {w:g} x "
+                                   "condition-matched, tie: t2 auc",
                            "values": {k: list(v) for k, v in sel.items()}},
              "nuisance_audit": nuisance_audit(sc[sc.role.isin(["t2", "t3"])]).to_dict("records")}
     for role in ("t2", "t3"):
-        d = sc[sc.role == role]
-        if len(d) and d.y.nunique() == 2:
-            mt = matched_subset(d, "cond")
-            if len(mt) and mt.y.nunique() == 2:
-                extra[f"{role}_condition_matched"] = evaluate_scores(mt.assign(role=role).pipe(
-                    lambda x: pd.concat([x, sc[sc.role == "rcal"]])), ecfg, report_t3=(role == "t3"))["eps"]
+        m = matched_report(sc, role, ecfg)
+        if m is not None:
+            extra[f"{role}_condition_matched"] = m
     for spec in specs:
         col = f"score@{spec}"
         if col in sc:

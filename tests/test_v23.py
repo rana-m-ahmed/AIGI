@@ -1,6 +1,7 @@
 """v2.3 hardening pass: regressions for every defect fixed in that pass (see docs/decisions.md)."""
 from __future__ import annotations
 
+import io
 import json
 import os
 from types import SimpleNamespace
@@ -695,3 +696,80 @@ def test_data_audit_runs_end_to_end_on_real_shards(tmp_path):
     assert res["eval"]["calibration"]["t2"]["calibrated_share"] == 0.0
     for f in ("AUDIT.md", "audit.json", "audit_exclude.parquet", "excluded.png", "kept_lowest_chroma.png", "crop_stats.parquet"):
         assert os.path.exists(tmp_path / "out" / f), f
+
+
+def test_calibration_copies_fill_only_conditions_the_genuine_reals_miss():
+    """Only 15 % of T2 had own-condition calibration: R-cal is JPEG 70-85, tests are 95+ or lossless."""
+    from aigi_ingest.config import GateCfg
+    from aigi_ingest.gates import decode_normalize
+    from aigi_train.config import EvalCfg
+    from aigi_train.data import condition_of
+    from aigi_train.evaluate import evaluate_scores, recode
+    b = io.BytesIO()
+    Image.fromarray(photo(300, 400, 2)).save(b, "JPEG", quality=75)
+    e = EvalCfg(bootstrap=10)
+    for spec, want in (("jpeg96:420", "jpeg95-101:420"), ("jpeg96:444", "jpeg95-101:444"), ("png", "lossless")):
+        _, info = decode_normalize(recode(b.getvalue(), spec), GateCfg())
+        assert condition_of(info.fmt, info.qf, info.subsampling, 400, 300, e.qf_bands, e.res_bands).startswith(want)
+
+    rng = np.random.default_rng(0)
+
+    def rows(n, role, y, cond, mean, derived=False):
+        return pd.DataFrame({"role": role, "y": y, "cond": cond, "score": rng.normal(mean, 1, n),
+                             "derived_cal": derived, "gen": "g", "stratum": "s"})
+
+    base = pd.concat([rows(200, "rcal", 0, "a", 0.0), rows(100, "t2", 0, "b", 5.0), rows(100, "t2", 1, "b", 9.0)])
+    with_copies = pd.concat([base, rows(200, "rcal", 0, "b", 5.0, True), rows(200, "rcal", 0, "a", 50.0, True)])
+    r0, r1 = evaluate_scores(base, e)["eps"]["0.05"], evaluate_scores(with_copies, e)["eps"]["0.05"]
+    assert r1["global_threshold"] == r0["global_threshold"]                 # copies never move the pooled one
+    assert r1["mondrian_groups"]["a"] == r0["mondrian_groups"]["a"]         # genuine reals win where present
+    assert r1["derived_calibration_groups"] == ["b"] and r0["derived_calibration_groups"] == []
+    assert r0["t2"]["mondrian"]["fpr"] > 0.8 and r1["t2"]["mondrian"]["fpr"] < 0.15
+    assert r1["t2"]["global"]["n_real"] == 100
+
+
+def test_selection_does_not_reward_a_model_that_only_wins_through_size_and_format():
+    from aigi_train.config import EvalCfg
+    from aigi_train.jobs import select_on_t2
+
+    def rep(tpr, auc=0.9):
+        return {"eps": {"0.05": {"t2": {"mondrian": {"tpr": tpr}, "global": {"auc": auc}}}}}
+
+    reports = {"cue": rep(0.99), "real": rep(0.80)}
+    matched = {"cue": rep(0.20)["eps"], "real": rep(0.75)["eps"]}
+    assert select_on_t2(reports, EvalCfg())[0] == "cue"
+    assert select_on_t2(reports, EvalCfg(), matched)[0] == "real"
+
+
+def test_nb9_flow_with_calibration_copies_ensemble_and_t3(tmp_path, monkeypatch):
+    from aigi_train import evaluate, jobs
+    rng = np.random.default_rng(1)
+
+    def rows(role, label, n, cond):
+        return pd.DataFrame({"role": role, "label": label, "cond": cond, "gen": "g", "stratum": "s",
+                             "sample": [f"{role}-{label}-{i}" for i in range(n)], "path": "p",
+                             "fmt": "jpeg", "w": 512, "h": 512, "qf": 75, "sub": "420", "size": 1000})
+
+    allr = pd.concat([rows("rcal", "real", 120, "a"), *(rows(r, lab, 120, "b")
+                      for r in ("t2", "t3") for lab in ("real", "fake"))], ignore_index=True)
+
+    def fake_scores(model, sub, ecfg, device, perturb_spec=None, recode_spec=None, log=print, **kw):
+        res = sub.reset_index(drop=True).copy()
+        res["y"] = (res["label"] == "fake").astype(int)
+        res["score"] = rng.normal(0, 1, len(res)) + 4 * res["y"]
+        if recode_spec:
+            res["cond"] = "b"
+        return res
+
+    monkeypatch.setattr(evaluate, "load_detector", lambda *a, **k: object())
+    monkeypatch.setattr(evaluate, "score_originals", fake_scores)
+    monkeypatch.setattr(jobs, "_eval_rows",
+                        lambda md, roots, out, roles, m=None: allr[allr.role.isin(roles)].reset_index(drop=True))
+    monkeypatch.setattr(jobs, "_manifest_dir", lambda d: str(tmp_path))
+    rep = jobs.nb9_evaluate(model_paths=["a/final_ema.pt", "b/final_ema.pt"], out_dir=str(tmp_path / "e"),
+                            report_t3=True, robustness=("jpeg75",), input_dir=str(tmp_path / "none"),
+                            working_dir=str(tmp_path / "none"), eval_overrides={"bootstrap": 10}, log=lambda *_: None)
+    e5 = rep["models"][rep["best"]]["eps"]["0.05"]
+    assert e5["derived_calibration_groups"] == ["b"]
+    assert e5["t2"]["global"]["n_real"] == 120 and e5["t3"]["global"]["n_real"] == 120
+    assert "t2_condition_matched" in rep and "t3_condition_matched" in rep and "jpeg75" in rep["robustness"]

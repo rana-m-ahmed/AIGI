@@ -121,6 +121,11 @@ class EvalCfg:
     eps: tuple = (0.05, 0.01)            # target false-positive rates
     select_eps: float = 0.05             # model selection (T2 only): Mondrian TPR at this eps, tie -> T2 AUC
     mondrian_min_n: int = 60             # per-condition calibration size; smaller groups pool
+    # re-saved copies of the R-cal REALS ('png' or 'jpegQ:420|444'), for conditions the genuine R-cal
+    # reals do not fill (they are mostly JPEG 70-85). Approximate: a copy has been compressed before.
+    cal_variants: tuple = ("jpeg90:420", "jpeg96:420", "jpeg96:444", "png")
+    select_matched_weight: float = 0.5   # selection = (1-w) * all of T2 + w * condition-matched T2
+    select_matched_min: int = 100        # fewer matched images per class: select on all of T2 only
     bootstrap: int = 1000
     qf_bands: tuple = (0, 70, 85, 95, 101)        # JPEG QF band edges ([lo, hi)); lossless = own band
     res_bands: tuple = (0, 512, 1024, 2048, 10 ** 6)  # short-side edges

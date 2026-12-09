@@ -57,7 +57,10 @@ aigi-manifest-v1 (train_index, train_manifest, eval_index) + aigi-src-* shards
    are reflect-padded. Conditions (`cond`) come from the bytes, never from labels.
 5. **Thresholds from R-cal reals only. Select on T2, then look at T3 once per report.** NB-9 scores
    R-cal + T2 for every model and their R-cal-z-scored ensemble, `select_on_t2` picks ONE candidate
-   (Mondrian TPR at `select_eps`, tie: T2 AUC), and only then scores T3 for that candidate. The look
+   (Mondrian TPR at `select_eps`, averaged with the same on the condition-matched subset, D-45; tie:
+   T2 AUC). Conditions the R-cal reals do not fill are calibrated on re-saved copies of them (D-44,
+   `evaluate.recode`; approximate, listed as `derived_calibration_groups`). Only then does it score
+   T3 for that candidate. The look
    counter (`t3_looks.json`, max over working dir, output and every attached input) is written with
    status `started` BEFORE T3 is scored, so a crash still spends the look. At most three looks.
 6. **Same decision on every rank.** Stop, fp32 escalation and checkpoint timing are decided from an

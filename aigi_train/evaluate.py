@@ -86,10 +86,24 @@ def perturb(arr: np.ndarray, spec: str | None) -> np.ndarray:
     return arr
 
 
+def recode(raw: bytes, spec: str) -> bytes:
+    """A calibration copy of an image as NEW FILE BYTES: 'png' or 'jpeg96:420' / 'jpeg96:444'."""
+    from PIL import Image
+    arr = decode_rgb(raw)
+    b = io.BytesIO()
+    if spec == "png":
+        Image.fromarray(arr).save(b, "PNG", compress_level=1)
+    else:
+        q, sub = spec[4:].split(":")
+        Image.fromarray(arr).save(b, "JPEG", quality=int(q), subsampling={"444": 0, "420": 2}[sub])
+    return b.getvalue()
+
+
 class OriginalsDataset:
-    def __init__(self, rows: pd.DataFrame, s: int, k: int, ecfg: EvalCfg, perturb_spec: str | None = None) -> None:
+    def __init__(self, rows: pd.DataFrame, s: int, k: int, ecfg: EvalCfg, perturb_spec: str | None = None,
+                 recode_spec: str | None = None) -> None:
         self.rows = rows.reset_index(drop=True)
-        self.s, self.k, self.ecfg, self.pspec = s, k, ecfg, perturb_spec
+        self.s, self.k, self.ecfg, self.pspec, self.recode = s, k, ecfg, perturb_spec, recode_spec
         self.reader = PReader()
 
     def __len__(self) -> int:
@@ -102,6 +116,8 @@ class OriginalsDataset:
         meta = {"i": i, "err": None, "failed": False}
         try:
             raw = self.reader.read(r["path"], r["offset"], r["size"])
+            if self.recode:                     # unlike `perturb`, the condition is that of the copy
+                raw = recode(raw, self.recode)
             try:
                 arr, info = decode_normalize(raw, GateCfg(max_pixels=200_000_000), strict_alpha=False)
                 meta.update(fmt=info.fmt, qf=info.qf, sub=info.subsampling, w=arr.shape[1], h=arr.shape[0])
@@ -124,8 +140,9 @@ def _collate(b):
 
 @torch.no_grad()
 def score_originals(model: Detector, rows: pd.DataFrame, ecfg: EvalCfg, device, *, batch: int = 64,
-                    workers: int = 2, amp: bool = True, perturb_spec: str | None = None, log=print) -> pd.DataFrame:
-    ds = OriginalsDataset(rows, model.cfg.img_size, ecfg.crops, ecfg, perturb_spec)
+                    workers: int = 2, amp: bool = True, perturb_spec: str | None = None,
+                    recode_spec: str | None = None, log=print) -> pd.DataFrame:
+    ds = OriginalsDataset(rows, model.cfg.img_size, ecfg.crops, ecfg, perturb_spec, recode_spec)
     dl = torch.utils.data.DataLoader(ds, batch_size=max(1, batch // ecfg.crops), num_workers=workers,
                                      collate_fn=_collate)
     use_amp = amp and device.type == "cuda"
@@ -205,6 +222,11 @@ def fit_temperature(scores: np.ndarray, y: np.ndarray) -> tuple[float, float]:
     return float(1 / a.detach().clamp_min(1e-3)), float(b.detach())
 
 
+def derived_mask(df: pd.DataFrame) -> pd.Series:
+    """Rows that are re-saved calibration copies (`recode`), not images as collected."""
+    return df["derived_cal"].eq(True) if "derived_cal" in df else pd.Series(False, index=df.index)
+
+
 def zscore_by_rcal(df: pd.DataFrame, score: str = "score") -> pd.Series:
     r = df[(df.role == "rcal") & (df.y == 0)][score]
     return (df[score] - r.mean()) / (r.std() + 1e-8)
@@ -218,13 +240,24 @@ def evaluate_scores(scored: pd.DataFrame, ecfg: EvalCfg, *, report_t3: bool = Fa
     bad = scored[score].isna()
     n_failed = {k: int(v) for k, v in scored[bad].role.value_counts().items()}
     scored = scored[~bad]
-    rcal = scored[(scored.role == "rcal") & (scored.y == 0)]
+    cal = scored[(scored.role == "rcal") & (scored.y == 0)]
+    rcal, copies = cal[~derived_mask(cal)], cal[derived_mask(cal)]
+    scored = scored[~derived_mask(scored)]
     rep: dict = {"n": {k: int(v) for k, v in scored.role.value_counts().items()}, "n_failed": n_failed, "eps": {}}
     roles = ["t2"] + (["t3"] if report_t3 else [])
     for eps in ecfg.eps:
         tg = conformal_threshold(rcal[score].to_numpy(), eps)
         tm = mondrian_thresholds(rcal[score].to_numpy(), rcal["cond"].to_numpy(), eps, ecfg.mondrian_min_n)
-        e = {"global_threshold": tg, "mondrian_groups": {k: v for k, v in tm.items() if not k.startswith("_")},
+        # conditions the genuine reals do not fill: threshold from re-saved copies (approximate).
+        # The pooled and global thresholds never use copies.
+        derived = []
+        for g, sg in copies.groupby("cond"):
+            t = conformal_threshold(sg[score].dropna().to_numpy(), eps)
+            if str(g) not in tm and sg[score].notna().sum() >= ecfg.mondrian_min_n and np.isfinite(t):
+                tm[str(g)] = t
+                derived.append(str(g))
+        tm["_fallback"] = [g for g in tm["_fallback"] if g not in derived]
+        e = {"derived_calibration_groups": derived, "global_threshold": tg, "mondrian_groups": {k: v for k, v in tm.items() if not k.startswith("_")},
              "mondrian_fallback": tm["_fallback"],
              "coverage_check": coverage_check(rcal[score].to_numpy(), rcal["cond"].to_numpy(), eps,
                                               ecfg.mondrian_min_n, reps=100)}
@@ -265,6 +298,8 @@ def markdown_report(rep: dict, title: str) -> str:
         L += [f"## Target FPR {float(eps):.0%}", "",
               f"Global threshold {e['global_threshold']:.4f}; Mondrian groups {len(e['mondrian_groups'])}, "
               f"pooled fallback for {len(e['mondrian_fallback'])}.",
+              f"{len(e.get('derived_calibration_groups', []))} of the groups are calibrated on re-saved copies of "
+              "R-cal reals (approximate, no formal guarantee).",
               f"Coverage check (R-cal splits): worst-condition FPR global {e['coverage_check']['global_worst']:.3f}, "
               f"Mondrian {e['coverage_check']['mondrian_worst']:.3f}.", "",
               "| set | AUC | AP | TPR | FPR | bAcc | worst-cond FPR (global) | worst-cond FPR (Mondrian) |",
