@@ -215,6 +215,9 @@ def nb8_train(*, manifest_dir: str | None = None, gen_dir: str | None = None, ro
     index = apply_audit(index, audit_dir or find_input("audit_exclude.parquet"), out_dir, log=log)
     n_gpu = gpus()
     device = device or ("cuda" if n_gpu else "cpu")
+    if device == "cuda" and cfg.run.expect_gpus and n_gpu < cfg.run.expect_gpus:
+        raise RuntimeError(f"this session has {n_gpu} GPU(s), expected {cfg.run.expect_gpus}: stopping before any "
+                           "time is spent (re-run the notebook; set run.expect_gpus=0 to train on fewer)")
     rdirs = resume_dirs()
     pf_path = os.path.join(out_dir, "preflight.json")
     prev_pf = [p for p in (os.path.join(d, "preflight.json") for d in rdirs) if os.path.exists(p)]
@@ -229,6 +232,7 @@ def nb8_train(*, manifest_dir: str | None = None, gen_dir: str | None = None, ro
     if pf:
         if cfg.model.fp32_level < 0:
             cfg.model.fp32_level = int(pf["audit"]["chosen_level"])
+            cfg.model.fp32_extra = tuple(pf["audit"].get("extra", ()))
         if pf.get("probe", {}).get("micro_batch"):
             cfg.optim.micro_batch = min(cfg.optim.micro_batch, int(pf["probe"]["micro_batch"]))
     cfg.model.fp32_level = max(0, cfg.model.fp32_level)

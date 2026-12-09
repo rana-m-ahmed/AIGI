@@ -17,13 +17,16 @@ def _amp(dev):
 
 
 @torch.no_grad()
-def activation_audit(model: Detector, batches: list[torch.Tensor], dev, *, margin: float = 0.5) -> dict:
+def activation_audit(model: Detector, batches: list[torch.Tensor], dev, *, margin: float = 0.5,
+                     max_extra: int = 6) -> dict:
     """Max |activation| of every block output and sub-layer output at each fp32 level; picks the
     lowest level where nothing is non-finite and the residual stream stays under margin*65504
     wherever it is still fp16."""
-    rows, chosen = [], None
-    for level in range(4):
-        set_fp32_level(model.backbone, level)
+    rows, chosen, extra = [], None, ()
+    attempts = [(lv, ()) for lv in range(4)]
+    while attempts:
+        level, ex = attempts.pop(0)
+        set_fp32_level(model.backbone, level, ex)
         stats: dict = {}
         hooks = []
 
@@ -50,13 +53,19 @@ def activation_audit(model: Detector, batches: list[torch.Tensor], dev, *, margi
         bad = [k for k, (_, fin, _) in stats.items() if not fin]
         risky = [k for k, (a, _, dt) in stats.items() if "float16" in dt and a > margin * FP16_MAX]
         worst = max(stats.items(), key=lambda kv: kv[1][0])
-        rows.append({"level": level, "nonfinite": bad[:8], "near_overflow_fp16": risky[:8],
+        rows.append({"level": level, "extra": list(ex), "nonfinite": bad[:8], "near_overflow_fp16": risky[:8],
                      "max_abs": round(worst[1][0], 1), "max_at": worst[0], "logits_finite": logit_ok})
-        if not bad and not risky and logit_ok and chosen is None:
-            chosen = level
+        if not bad and not risky and logit_ok:
+            chosen, extra = level, ex
             break
-    set_fp32_level(model.backbone, chosen if chosen is not None else 3)
-    return {"chosen_level": chosen if chosen is not None else 3, "levels": rows}
+        # only a few MLPs near the limit (the outlier blocks): fp32 for just those, fp16 elsewhere,
+        # tried before the next level (and before the all-fp32 level 3, 3x slower)
+        mlps = sorted({int(k[5:].split(".")[0]) for k in risky if k.endswith(".mlp") and k.startswith("block")})
+        if (level < 3 and not ex and not bad and logit_ok and mlps and len(mlps) <= max_extra
+                and all(k.endswith(".mlp") for k in risky)):
+            attempts.insert(0, (level, tuple(mlps)))
+    set_fp32_level(model.backbone, chosen if chosen is not None else 3, extra)
+    return {"chosen_level": chosen if chosen is not None else 3, "extra": list(extra), "levels": rows}
 
 
 def _step(model, x, y, dev):

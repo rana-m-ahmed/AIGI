@@ -30,6 +30,7 @@ class ModelCfg:
     head_dropout: float = 0.1
     grad_checkpointing: bool = True
     fp32_level: int = -1                 # -1 = decided by the fp16 audit (NB-8), else 0..3
+    fp32_extra: tuple = ()               # blocks whose MLP also runs in fp32 at levels 0-2 (audit result)
 
 
 @dataclass
@@ -97,6 +98,7 @@ class RunCfg:
     nonfinite_loss_burst_frac: float = 0.1   # non-finite LOSSES / flags_every above which fp32 escalates
     session_hours: float = 11.5          # Kaggle session budget seen by nb8_train (12 h hard limit)
     session_reserve_hours: float = 0.4   # kept free at the end for the final checkpoint + saving the version
+    expect_gpus: int = 2                 # NB-8 refuses to start on fewer (Kaggle 'GPU T4 x2'); 0 = any
     launch_attempts: int = 4             # fresh torchrun relaunches after OOM / hang / crash
     min_micro_batch: int = 2             # a pair must always fit in a micro-batch
     audit_margin: float = 0.5            # fp16 activation audit: max |act| must stay below margin * 65504

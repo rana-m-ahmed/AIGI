@@ -6,6 +6,8 @@ fp16 safety on T4 (no bf16). DINOv3-class models can push the residual stream pa
   1  residual stream kept in fp32; sub-layers still run in fp16
   2  level 1 + the MLP of the last third of blocks in fp32
   3  whole blocks in fp32 (slow; last resort)
+Levels 0-2 can add `fp32_extra`: individual blocks whose MLP the audit found near the fp16 limit
+(the DINOv3 outlier blocks) run in fp32, so the rest stays fp16 (about 3x faster than level 3).
 The NB-8 audit picks the lowest level with no non-finite activations; training escalates one
 level automatically if non-finite losses keep recurring."""
 from __future__ import annotations
@@ -122,18 +124,23 @@ def _fwd_l3(self, x, *a, **kw):
         return self._orig_forward(x.float(), *a, **kw)
 
 
-def set_fp32_level(model: nn.Module, level: int) -> None:
+def set_fp32_level(model: nn.Module, level: int, extra=None) -> None:
+    """`extra` (default: model._fp32_extra) = block indices that also get an fp32 MLP below level 3."""
+    if extra is None:
+        extra = getattr(model, "_fp32_extra", ())
+    extra = {int(i) for i in extra}
+    model._fp32_extra = tuple(sorted(extra))
     supported = all(hasattr(b, "norm1") and hasattr(b, "mlp") for b in model.blocks)
     n = len(model.blocks)
     for i, blk in enumerate(model.blocks):
         if not hasattr(blk, "_orig_forward"):
             blk._orig_forward = blk.forward
-        if level <= 0:
-            blk.forward = blk._orig_forward
-        elif level == 3 or not supported:
+        if level == 3 or (level > 0 and not supported):
             blk.forward = MethodType(_fwd_l3, blk)
-        elif level == 2 and i >= n - max(1, n // 3):
+        elif supported and i in extra or (level == 2 and i >= n - max(1, n // 3)):
             blk.forward = MethodType(_fwd_l2, blk)
+        elif level <= 0:
+            blk.forward = blk._orig_forward
         else:
             blk.forward = MethodType(_fwd_l1, blk)
     model._fp32_level = level
@@ -198,6 +205,7 @@ class Detector(nn.Module):
             except ImportError:      # older timm: tokens() makes the input require grad instead
                 pass
             self.backbone.set_grad_checkpointing(True)
+        self.backbone._fp32_extra = tuple(cfg.fp32_extra)
         set_fp32_level(self.backbone, max(0, cfg.fp32_level))
 
     def tokens(self, x_uint8: torch.Tensor) -> list[torch.Tensor]:

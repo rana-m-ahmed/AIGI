@@ -773,3 +773,61 @@ def test_nb9_flow_with_calibration_copies_ensemble_and_t3(tmp_path, monkeypatch)
     assert e5["derived_calibration_groups"] == ["b"]
     assert e5["t2"]["global"]["n_real"] == 120 and e5["t3"]["global"]["n_real"] == 120
     assert "t2_condition_matched" in rep and "t3_condition_matched" in rep and "jpeg75" in rep["robustness"]
+
+
+def test_fp32_extra_blocks_and_audit_choose_a_hybrid_instead_of_all_fp32():
+    """The real model has ONE block MLP near the fp16 limit; the audit used to answer 'level 3'
+    (everything fp32, ~3x slower). It now runs just that MLP in fp32."""
+    import torch
+    from aigi_train.audit import activation_audit
+    from aigi_train.config import ModelCfg
+    from aigi_train.model import Detector, set_fp32_level
+    from tests.test_train import TINY
+    torch.manual_seed(0)
+    m = Detector(ModelCfg(**TINY)).eval()
+    x = torch.randint(0, 256, (2, 3, 256, 256), dtype=torch.uint8)
+    ref = m(x)
+    set_fp32_level(m.backbone, 0, extra=(0,))
+    assert torch.allclose(m(x), ref, atol=1e-5)
+    assert getattr(m.backbone.blocks[0].forward, "__func__", None).__name__ == "_fwd_l2"
+    assert m.backbone.blocks[1].forward == m.backbone.blocks[1]._orig_forward      # others untouched
+    set_fp32_level(m.backbone, 0, extra=())
+    # the audit: a stub whose block-0 MLP emits fp16 values near the limit unless it runs in fp32
+    import torch.nn as nn
+    import aigi_train.audit as au
+
+    class Blk(nn.Module):
+        def __init__(self, hot=True):
+            super().__init__()
+            self.attn, self.mlp = nn.Identity(), nn.Identity()
+            self.fp32, self.hot = False, hot
+
+        def forward(self, x):
+            self.attn(x)
+            y = x.half() * (4e4 if self.hot and not self.fp32 else 1.0)
+            self.mlp(y.float() if self.fp32 else y)
+            return x
+
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.backbone = nn.Module()
+            self.backbone.blocks = nn.ModuleList([Blk(), Blk(hot=False)])
+
+        def forward(self, x):
+            for b in self.backbone.blocks:
+                x = b(x)
+            return x.float().mean(dim=(1, 2, 3))
+
+    def fake_set(bb, level, extra=None):
+        for i, b in enumerate(bb.blocks):
+            b.fp32 = level == 3 or i in (extra or ())
+
+    # mlp outputs are the identity of y: hooks see y's dtype
+    orig = au.set_fp32_level
+    au.set_fp32_level = fake_set
+    try:
+        r = au.activation_audit(Stub(), [torch.ones(1, 1, 2, 2)], torch.device("cpu"), margin=0.5)
+    finally:
+        au.set_fp32_level = orig
+    assert r["chosen_level"] == 0 and r["extra"] == [0], r["levels"]
