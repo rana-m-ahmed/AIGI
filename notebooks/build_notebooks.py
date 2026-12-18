@@ -11,6 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Commit every generated notebook installs. Default "main" (prints a loud warning in the notebook);
 # for a real run: AIGI_COMMIT=<sha> python notebooks/build_notebooks.py, then upload those notebooks.
 COMMIT_PIN = os.environ.get("AIGI_COMMIT", "main")
+NB9_REPORT_T3 = os.environ.get("AIGI_NB9_REPORT_T3", "").strip().lower() in {"1", "true", "yes"}
 
 SETUP = r'''# ---- SETUP (identical in every notebook) -----------------------------------------------
 # Kaggle settings for this notebook: Accelerator = __ACCEL__, Internet = ON, Persistence = files.
@@ -311,7 +312,8 @@ NB8_RUN = '''res = tjobs.nb8_train(manifest_dir=MANIFEST, gen_dir=os.path.join(O
 print({k: v for k, v in res.items() if k != "preflight"})
 assert res["exit_code"] == 0, "training failed: read the log above"'''
 
-NB9_RUN = FX_ROOTS + '''REPORT_T3 = bool(FIXTURE)     # True ONCE, for the final report (3 looks maximum)
+NB9_RUN = (FX_ROOTS + '''REPORT_T3 = bool(FIXTURE) or __NB9_REPORT_T3__
+MAX_PER_ROLE = None     # None evaluates every available sample
 ROBUSTNESS = ("jpeg75", "resize0.5", "blur1.0", "resize0.75+jpeg75")
 MODELS = None                 # None = every final_ema.pt under /kaggle/input (two = ensemble)
 if FIXTURE:
@@ -319,8 +321,9 @@ if FIXTURE:
     ROBUSTNESS = ("jpeg75",)
 rep_dir = os.path.join(OUT_ROOT, "aigi-eval-report") if FIXTURE else "/kaggle/working/aigi-eval-report"
 res = tjobs.nb9_evaluate(model_paths=MODELS, manifest_dir=MANIFEST, roots=roots, out_dir=rep_dir,
-                         report_t3=REPORT_T3, robustness=ROBUSTNESS,
-                         pretrained=False if FIXTURE else None, log=LOG)'''
+                         report_t3=REPORT_T3, robustness=ROBUSTNESS, max_per_role=MAX_PER_ROLE,
+                         pretrained=False if FIXTURE else None, log=LOG)''').replace(
+    "__NB9_REPORT_T3__", str(NB9_REPORT_T3))
 
 NB9_SHOW = '''from IPython.display import Markdown, display
 import pandas as pd

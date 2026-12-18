@@ -19,6 +19,7 @@ generation, DDP LoRA fine-tuning, real-only condition-calibrated evaluation. Ver
 | [development.md](development.md) | test, debug, add a source/gate/notebook |
 | [decisions.md](decisions.md) | know why something is the way it is (and the bugs already fixed) |
 | [training.md](training.md) | work on Parts 2–3: generation, training, evaluation (`aigi_train`) |
+| [training_results.md](training_results.md) | review the completed Kaggle NB-8/NB-9 run, metrics, evidence and limits |
 
 ## Repository map
 

@@ -10,7 +10,8 @@ from the Part-1 windows, DDP LoRA fine-tuning of DINOv3-L with fp16 overflow/OOM
 and evaluation with real-only, condition-conditional (Mondrian conformal) thresholds. See
 [docs/training.md](docs/training.md).
 
-**Documentation:** start at [docs/index.md](docs/index.md); AI agents: [AGENTS.md](AGENTS.md).
+**Documentation:** start at [docs/index.md](docs/index.md); the completed NB-8/NB-9 results are in
+[docs/training_results.md](docs/training_results.md); AI agents: [AGENTS.md](AGENTS.md).
 
 ## Repository layout
 

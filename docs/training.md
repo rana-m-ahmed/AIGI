@@ -4,6 +4,9 @@ GPU notebooks (Kaggle T4 ×2). They consume Part 1's `aigi-manifest-v1` and neve
 The research framing (contributions C1–C4, experiments E1–E6) is in the plan doc, tab
 "Part 2–3 — Fine-tuning & contribution".
 
+The completed Kaggle run, exact training/evaluation metrics, preserved run artifacts and result
+limitations are documented in [training_results.md](training_results.md).
+
 ## Dataflow
 
 ```
@@ -16,8 +19,10 @@ aigi-manifest-v1 (train_index, train_manifest, eval_index) + aigi-src-* shards
  │      └─ launch(): torchrun --nproc_per_node=2 aigi_train.train  (fresh relaunch on failure)
  │             └─ out: ckpt/ckpt-*.pt (trainable only), final_ema.pt, train_log.jsonl, STATUS.json
  │
- └─ NB-9 nb9_evaluate ── score originals (5 aligned native crops) per model, one model per GPU
-        └─ R-cal reals → global + Mondrian conformal thresholds → T2 (+T3 once) report, ensemble,
+ └─ NB-9 nb9_evaluate ── score originals (5 aligned native crops); models run across GPUs, or a single
+        selected model is row-sharded across both GPUs
+        └─ R-cal reals → global + Mondrian conformal thresholds → T2, then T3 for the selected candidate
+           (T3 look counter allows at most three reports), ensemble,
            nuisance audit, condition-matched metrics, robustness grid → EVAL.md, eval_full.json
 ```
 
@@ -55,13 +60,14 @@ aigi-manifest-v1 (train_index, train_manifest, eval_index) + aigi-src-* shards
    With an identity autoencoder both members are pixel-identical (tested).
 4. **No resize at evaluation.** Originals are scored with 8-aligned native 256 px crops; small images
    are reflect-padded. Conditions (`cond`) come from the bytes, never from labels.
-5. **Thresholds from R-cal reals only. Select on T2, then look at T3 once per report.** NB-9 scores
+5. **Thresholds from R-cal reals only. Select on T2, then score T3 for the selected candidate only.** NB-9 scores
    R-cal + T2 for every model and their R-cal-z-scored ensemble, `select_on_t2` picks ONE candidate
    (Mondrian TPR at `select_eps`, averaged with the same on the condition-matched subset, D-45; tie:
    T2 AUC). Conditions the R-cal reals do not fill are calibrated on re-saved copies of them (D-44,
    `evaluate.recode`; approximate, listed as `derived_calibration_groups`). Only then does it score
    T3 for that candidate. The look
-   counter (`t3_looks.json`, max over working dir, output and every attached input) is written with
+   counter (`t3_looks.json`, max over working dir, output and every attached input; at most three
+   reports) is written with
    status `started` BEFORE T3 is scored, so a crash still spends the look. At most three looks.
 6. **Same decision on every rank.** Stop, fp32 escalation and checkpoint timing are decided from an
    `all_reduce(MAX)` of flags; only rank 0 writes checkpoints. Validation is triggered by the step

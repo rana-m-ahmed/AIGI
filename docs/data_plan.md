@@ -1,8 +1,9 @@
-# Final data plan (before training)
+# Final training data plan and audit
 
-Status 2026-12-08: the training data is audited and ready. Final NB-7b run (Kaggle `aigi-nb7b-audit`
-version 4): 163,892 crops measured, 193 groups excluded, 163,696 crops left; block shares of the
-images seen A 0.35 / B 0.55 / C 0.10.
+Status 2026-12-18: NB-7b data audit, NB-8 training and NB-9 evaluation are complete. Final NB-7b run
+(Kaggle `aigi-nb7b-audit` version 4): 163,892 crops measured, 193 groups excluded, 163,696 crops
+left; block shares of the images seen A 0.35 / B 0.55 / C 0.10. See the
+[Kaggle training and evaluation report](training_results.md) for metrics, evidence and limits.
 
 ## Steps
 
@@ -11,8 +12,9 @@ images seen A 0.35 / B 0.55 / C 0.10.
 | 1 | Acquisition, gates D1-D12 | Part 1 | done: all blocking gates pass |
 | 2 | Generate aligned pairs (block A recon, block C local edits) from 17.5K windows | NB-7, GPU | done: 14,947 A pairs + 2,497 C pairs |
 | 3 | Final audit of the exact training crops; list broken ones | NB-7b, CPU | done |
-| 4 | Fix calibration and evaluation fairness (D-44, D-45) | NB-9 side | done in code; NB-9 still to run |
-| 5 | Train with the audit exclusions applied | NB-8 | after 3 |
+| 4 | Fix calibration and evaluation fairness (D-44, D-45) | NB-9 side | done; evaluated in completed NB-9 run |
+| 5 | Train with the audit exclusions applied | NB-8 | done: 4,687 / 4,687 steps |
+| 6 | Evaluate selected model on T2 and final T3 report | NB-9 | done: 7,047 R-cal, 76,856 T2, 42,794 T3; look 3 / 3 |
 
 ## Training composition (D-42)
 
@@ -25,7 +27,13 @@ images seen A 0.35 / B 0.55 / C 0.10.
 Real/fake is 50/50 by construction. Before D-42 the weights counted a pair as one image, so
 block A would have taken 61 % of today's data. NB-7b reports the real figures.
 
-## Audit findings so far
+## Final audit and evaluation findings
+
+The final NB-9 evaluation confirms the earlier concerns: overall T3 AUC is 0.9739, while observed
+FPR at the nominal 5% target is 15.2% and condition-matched T3 FPR is 26.7%. Metadata-only balanced
+accuracy is 0.9455 on pooled T3. The result is promising for ranking, but the current threshold is
+not suitable as a production cutoff. See [training_results.md](training_results.md) for the complete
+analysis and raw artifacts.
 
 | Finding | Effect | Action |
 |---|---|---|

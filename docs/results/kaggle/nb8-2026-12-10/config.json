@@ -1,0 +1,180 @@
+{
+ "audit": {
+  "flat_std": 1.0,
+  "meta_warn": 0.75,
+  "min_calibrated": 0.8,
+  "probe_units": 3000,
+  "probe_warn": 0.65,
+  "static_chroma": 0.6,
+  "static_lowfreq": 0.3,
+  "workers": 4
+ },
+ "data": {
+  "block_weights": {
+   "A": 0.35,
+   "B": 0.55,
+   "C": 0.1
+  },
+  "blocks": [
+   "A",
+   "B",
+   "C"
+  ],
+  "blur_sigma": [
+   0.2,
+   1.2
+  ],
+  "class_balance": true,
+  "family_temperature": 0.5,
+  "jpeg_q": [
+   65,
+   100
+  ],
+  "noise_sigma": [
+   1.0,
+   4.0
+  ],
+  "p_blur": 0.1,
+  "p_flip": 0.5,
+  "p_jpeg": 0.3,
+  "p_jpeg444": 0.3,
+  "p_noise": 0.05,
+  "p_resize": 0.2,
+  "p_shift": 0.25,
+  "p_webp": 0.05,
+  "prefetch": 4,
+  "resize_f": [
+   0.5,
+   0.95
+  ],
+  "seed": 1234,
+  "shift_max": 15,
+  "val_frac": 0.01,
+  "val_max": 4000,
+  "webp_q": [
+   70,
+   100
+  ],
+  "workers": 2
+ },
+ "eval": {
+  "agg": "mean",
+  "bootstrap": 1000,
+  "cal_variants": [
+   "jpeg90:420",
+   "jpeg96:420",
+   "jpeg96:444",
+   "png"
+  ],
+  "crops": 5,
+  "eps": [
+   0.05,
+   0.01
+  ],
+  "mondrian_min_n": 60,
+  "qf_bands": [
+   0,
+   70,
+   85,
+   95,
+   101
+  ],
+  "res_bands": [
+   0,
+   512,
+   1024,
+   2048,
+   1000000
+  ],
+  "select_eps": 0.05,
+  "select_matched_min": 100,
+  "select_matched_weight": 0.5
+ },
+ "gen": {
+  "batch": 4,
+  "feather": 6,
+  "local_area": [
+   0.05,
+   0.35
+  ],
+  "max_windows": 0,
+  "vae_weights": [
+   0.5,
+   0.5
+  ],
+  "vaes": [
+   "stabilityai/sd-vae-ft-mse",
+   "madebyollin/sdxl-vae-fp16-fix"
+  ]
+ },
+ "model": {
+  "backbone": "vit_large_patch16_dinov3.lvd1689m",
+  "fp32_extra": [
+   0
+  ],
+  "fp32_level": 0,
+  "grad_checkpointing": true,
+  "head_dim": 256,
+  "head_dropout": 0.1,
+  "head_heads": 4,
+  "head_layers": [
+   -1,
+   -7,
+   -13
+  ],
+  "img_size": 256,
+  "lora_alpha": 32.0,
+  "lora_dropout": 0.0,
+  "lora_last_n": 0,
+  "lora_mlp": false,
+  "lora_rank": 16,
+  "lora_targets": [
+   "qkv",
+   "proj"
+  ],
+  "pretrained": true
+ },
+ "name": "dinov3l-lora",
+ "optim": {
+  "betas": [
+   0.9,
+   0.999
+  ],
+  "ema_decay": 0.999,
+  "ema_warmup": 10,
+  "global_batch": 128,
+  "grad_clip": 1.0,
+  "label_smoothing": 0.0,
+  "lr": 0.0005,
+  "lr_head_mult": 2.0,
+  "micro_batch": 32,
+  "min_lr_frac": 0.02,
+  "pair_rank_margin": 1.0,
+  "pair_rank_weight": 0.1,
+  "scaler_floor": 16.0,
+  "scaler_growth_interval": 500,
+  "scaler_init": 16384.0,
+  "total_images": 600000,
+  "warmup_frac": 0.03,
+  "weight_decay": 0.05
+ },
+ "run": {
+  "audit_margin": 0.5,
+  "budget_efficiency": 0.85,
+  "ckpt_every_min": 30.0,
+  "eval_every_images": 200000,
+  "expect_gpus": 2,
+  "flags_every": 50,
+  "hang_timeout_min": 15.0,
+  "launch_attempts": 4,
+  "log_every": 25,
+  "max_hours": 11.0,
+  "min_micro_batch": 2,
+  "nccl_timeout_min": 10.0,
+  "nonfinite_burst_frac": 0.2,
+  "nonfinite_loss_burst_frac": 0.1,
+  "probe_headroom": 0.82,
+  "session_hours": 11.5,
+  "session_reserve_hours": 0.4
+ }
+}

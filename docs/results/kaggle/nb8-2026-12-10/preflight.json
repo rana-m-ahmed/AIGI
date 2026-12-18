@@ -1,0 +1,46 @@
+{
+ "device": "cuda:0",
+ "audit": {
+  "chosen_level": 0,
+  "extra": [
+   0
+  ],
+  "levels": [
+   {
+    "level": 0,
+    "extra": [],
+    "nonfinite": [],
+    "near_overflow_fp16": [
+     "block0.mlp"
+    ],
+    "max_abs": 157650.3,
+    "max_at": "block22",
+    "logits_finite": true
+   },
+   {
+    "level": 0,
+    "extra": [
+     0
+    ],
+    "nonfinite": [],
+    "near_overflow_fp16": [],
+    "max_abs": 157669.3,
+    "max_at": "block22",
+    "logits_finite": true
+   }
+  ]
+ },
+ "probe": {
+  "micro_batch": 64,
+  "tried": [
+   {
+    "mb": 64,
+    "peak_gb": 3.71
+   }
+  ],
+  "total_gb": 14.56
+ },
+ "img_s_per_gpu": 22.02,
+ "reachable_images_this_session": 1495862,
+ "sessions_needed": 0.4
+}

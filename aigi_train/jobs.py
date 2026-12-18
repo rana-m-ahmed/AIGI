@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import pandas as pd
@@ -361,6 +362,35 @@ def select_on_t2(reports: dict, ecfg, matched: dict | None = None) -> tuple[str,
     return best, vals
 
 
+def _score_rows_parallel(rows: pd.DataFrame, devices: list, models: list, scorer, *, log=print, **kwargs):
+    """Score disjoint row partitions in parallel when one model can use otherwise idle GPUs."""
+    if len(devices) != len(models):
+        raise ValueError("each scoring device must have exactly one loaded model")
+    if len(devices) == 1:
+        return scorer(models[0], rows, devices[0], log=log, **kwargs)
+
+    kwargs.setdefault("workers", 0)
+    parts = [rows.iloc[i::len(devices)].copy() for i in range(len(devices))]
+    results, errors = [None] * len(devices), []
+
+    def work(i):
+        try:
+            results[i] = scorer(models[i], parts[i], devices[i],
+                                log=lambda msg: log(f"[GPU {i}] {msg}"), **kwargs)
+        except BaseException as e:
+            errors.append((i, e))
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(len(devices))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        i, e = errors[0]
+        raise RuntimeError(f"parallel scoring failed on GPU {i}: {type(e).__name__}: {e}") from e
+    return pd.concat(results, ignore_index=True).sort_values("sample", kind="stable").reset_index(drop=True)
+
+
 def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | None = None, roots: dict | None = None,
                  out_dir: str | None = None, report_t3: bool = False, robustness: tuple = (),
                  pretrained: bool | None = None, max_per_role: int | None = None, input_dir: str = "/kaggle/input",
@@ -369,8 +399,6 @@ def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | No
     """Score R-cal + T2 with every model (and their z-scored ensemble), select ONE candidate on T2,
     and only then -- if report_t3 -- score and report T3 for that single candidate. The T3 look
     is recorded BEFORE any T3 image is scored, so a crash cannot leave an uncounted look."""
-    import threading
-
     import torch
 
     from .config import EvalCfg
@@ -401,21 +429,28 @@ def nb9_evaluate(*, model_paths: list[str] | None = None, manifest_dir: str | No
 
         def work(i, nm):
             try:
-                dev = devs[i % len(devs)]
-                m = load_detector(path_of[nm], dev, pretrained=pretrained)
-                sc = score_originals(m, sub, ecfg, dev, log=log)
+                score_devs = devs if len(names) == 1 else [devs[i % len(devs)]]
+                models = [load_detector(path_of[nm], dev, pretrained=pretrained) for dev in score_devs]
+
+                def score(m, rows, dev, **kwargs):
+                    return score_originals(m, rows, ecfg, dev, **kwargs)
+
+                def score_rows(rows, **kwargs):
+                    return _score_rows_parallel(rows, score_devs, models, score, log=log, **kwargs)
+
+                sc = score_rows(sub)
                 cal = sub[(sub.role == "rcal") & (sub.label == "real")]
-                copies = [score_originals(m, cal, ecfg, dev, recode_spec=v, log=log).assign(
+                copies = [score_rows(cal, recode_spec=v).assign(
                     derived_cal=True, sample=lambda d, v=v: d["sample"] + "@" + v)
                     for v in (ecfg.cal_variants if len(cal) else ())]
                 for spec in (specs if with_robustness else ()):
-                    r2 = score_originals(m, sub[sub.role.isin(["rcal", "t2"])], ecfg, dev, perturb_spec=spec, log=log)
+                    r2 = score_rows(sub[sub.role.isin(["rcal", "t2"])], perturb_spec=spec)
                     sc = sc.merge(r2[["sample", "score"]].rename(columns={"score": f"score@{spec}"}),
                                   on="sample", how="left")
                 if copies:
                     sc = pd.concat([sc.assign(derived_cal=False), *copies], ignore_index=True)
                 res[nm] = sc
-                del m
+                del models
             except BaseException as e:  # noqa: BLE001  (re-raised below with the model name)
                 errs.append((nm, e))
 

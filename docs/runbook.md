@@ -73,6 +73,7 @@ and the stage's log says why. Re-running a single stage: push its notebook again
 - Stop a run early: create `/kaggle/working/aigi-train-<NAME>/STOP` (it stops at the next flag sync
   with a checkpoint).
 - NB-9: scores R-cal + T2 for every attached model and their ensemble and selects ONE on T2
-  (printed as "Selected on T2"). Set `REPORT_T3 = True` once for the final numbers: the look is
-  counted before T3 is scored (a crash still counts), T3 is scored for the selected candidate only,
+  (printed as "Selected on T2"). For the uncapped final report, build with
+  `AIGI_NB9_REPORT_T3=1`; the generated notebook evaluates every available sample and scores T3
+  for the selected candidate only. The look is counted before T3 is scored (a crash still counts),
   and a fourth look is refused.

@@ -741,6 +741,23 @@ def test_selection_does_not_reward_a_model_that_only_wins_through_size_and_forma
     assert select_on_t2(reports, EvalCfg(), matched)[0] == "real"
 
 
+def test_nb9_single_model_scoring_partitions_rows_across_available_gpus():
+    from aigi_train.jobs import _score_rows_parallel
+
+    rows = pd.DataFrame({"sample": [f"sample-{i:02}" for i in range(9)], "value": range(9)})
+    seen = []
+
+    def scorer(model, part, device, log, workers):
+        seen.append((device, len(part), workers))
+        return part.assign(scored_by=device)
+
+    scored = _score_rows_parallel(rows, ["gpu0", "gpu1"], ["model0", "model1"], scorer,
+                                  log=lambda *_: None)
+    assert sorted(seen) == [("gpu0", 5, 0), ("gpu1", 4, 0)]
+    assert scored["sample"].tolist() == rows["sample"].tolist()
+    assert scored["scored_by"].value_counts().to_dict() == {"gpu0": 5, "gpu1": 4}
+
+
 def test_nb9_flow_with_calibration_copies_ensemble_and_t3(tmp_path, monkeypatch):
     from aigi_train import evaluate, jobs
     rng = np.random.default_rng(1)
